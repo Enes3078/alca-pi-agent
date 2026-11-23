@@ -30,6 +30,13 @@ bulmak"):
 Pin, pull-up, kenar ve süzgeç ayarları /etc/alca-pi-agent.env'den okunur (dosya
 yalnız root'a açık: ``sudo`` ile çalıştırın); komut satırı onları ezer. Ajan
 servisi çalışırken pin meşgul olabilir: önce ``sudo systemctl stop alca-pi-agent``.
+
+Çok girişli cihaz (README "Çok girişli (çok portlu) cihaz"): ajanın CRM'den
+aldığı son giriş düzeni kuyruk dosyasının yanındaki önbellekte durur. ``--pin``
+verilmezse ve önbellekte giriş varsa BÜTÜN girişler birlikte, her biri ajanın
+o girişe uyguladığı ayarla (agent_params) izlenir. ``--pin 17,22`` (ya da
+``--pin 17 --pin 22``) yalnız o pinleri izler; pin bir girişe aitse o girişin
+ayarı kullanılır. Tek pinli kullanım eskisi gibidir.
 """
 from __future__ import annotations
 
@@ -52,12 +59,21 @@ except ImportError as exc:
 # /opt/alca-pi-agent/ ve depo klasörü). Kural iki yerde yazılırsa ayrışır.
 from alca_pi_agent import (
     ENV_DOSYASI,
+    ESKI_KUYRUK_DOSYASI,
     FAST_CYCLE_SECONDS,
+    GPIO_TO_PHYSICAL_PIN,
+    KUYRUK_DOSYASI,
     Config,
+    ConfigError,
+    DurationCycleDetector,
     PulseCycleDetector,
     ayar_degeri,
+    config_cache_path,
     min_interval_suggestion,
     pulse_active_level,
+    read_config_cache,
+    reader_specs,
+    yeni_yoksa_eski,
 )
 
 # Ölçüm süzgeci: bundan kısa aktif ya da boş parçalar (kontak sıçraması,
@@ -184,6 +200,136 @@ def ayarlari_belirle(args: argparse.Namespace, dosya: dict[str, str] | None) -> 
         "max_active": sayi(args.max_active, "ALCA_PULSE_MAX_ACTIVE_SECONDS", _ONDEGER["pulse_max_active_seconds"]),
         "min_interval": sayi(args.min_interval, "ALCA_PULSE_MIN_INTERVAL_SECONDS", _ONDEGER["pulse_min_interval_seconds"]),
     }
+
+
+# ---------------------------------------------------------------------------
+# Çok girişli cihaz: hangi pinler, hangi ayarla izlenir
+# ---------------------------------------------------------------------------
+
+_KOMUT_SATIRI_YOK = {"pin": None, "pull_up": None, "edge": None, "min_active": None, "rearm": None,
+                     "max_active": None, "min_interval": None}
+
+
+def _sure_ayarlari(dosya: dict[str, str]) -> dict[str, Any]:
+    """Ayar dosyasındaki süre süzgeci (Config alanları); yoksa ajanın öndeğeri."""
+    seviye = ayar_degeri(dosya, "ALCA_DURATION_ACTIVE_LEVEL")[1].lower()
+    sonuc: dict[str, Any] = {"duration_active_level": seviye if seviye in {"high", "low"} else "high"}
+    for alan, anahtar in (
+        ("duration_start_stable_seconds", "ALCA_DURATION_START_STABLE_SECONDS"),
+        ("duration_stop_stable_seconds", "ALCA_DURATION_STOP_STABLE_SECONDS"),
+        ("duration_dropout_grace_seconds", "ALCA_DURATION_DROPOUT_GRACE_SECONDS"),
+        ("min_duration_seconds", "ALCA_MIN_DURATION_SECONDS"),
+    ):
+        sonuc[alan] = _dosyadan_sayi(dosya, anahtar, _ONDEGER[alan])
+    return sonuc
+
+
+def _spec_ayari(spec) -> dict[str, Any]:
+    """Ajanın bir girişe uyguladığı ETKİN ayar, bu aracın ayar sözlüğü olarak."""
+    c = spec.config
+    sure_modu = c.measurement_mode == "duration"
+    return {
+        "pin": c.gpio_bcm,
+        "pull_up": c.pull_up,
+        # Süre girişinde ham görüntünün "aktif" seviyesi süre ayarından gelir.
+        "edge": ("rising" if c.duration_active_level == "high" else "falling") if sure_modu else c.pulse_edge,
+        "min_active": c.pulse_min_active_seconds,
+        "rearm": c.pulse_rearm_seconds,
+        "max_active": c.pulse_max_active_seconds,
+        "min_interval": c.pulse_min_interval_seconds,
+        "kod": spec.code,
+        "ad": spec.name,
+        "mod": c.measurement_mode,
+        "sure": {
+            "start_stable": c.duration_start_stable_seconds,
+            "stop_stable": c.duration_stop_stable_seconds,
+            "dropout_grace": c.duration_dropout_grace_seconds,
+            "min_duration": c.min_duration_seconds,
+        },
+    }
+
+
+def cihaz_ayari_yolu(args: argparse.Namespace, dosya: dict[str, str] | None) -> Path | None:
+    """Ajanın giriş düzeni önbelleği. Ayar dosyası okunamadıysa (token yok,
+    önbelleğin bu cihaza ait olduğu denetlenemez) yalnız açıkça verilirse."""
+    if getattr(args, "cihaz_ayari", None):
+        return Path(args.cihaz_ayari)
+    if dosya is None:
+        return None
+    kuyruk = ayar_degeri(dosya, "ALCA_QUEUE_DB")[1] or yeni_yoksa_eski(KUYRUK_DOSYASI, ESKI_KUYRUK_DOSYASI)
+    return config_cache_path(Path(kuyruk))
+
+
+def cihaz_girisleri(yol: Path | None, dosya: dict[str, str] | None) -> list[dict[str, Any]] | None:
+    """Önbellekteki girişler, ajanın uyguladığı ayarlarla (komut satırı hariç).
+    Önbellek yoksa ya da cihaz tek pinliyse None."""
+    if yol is None:
+        return None
+    d = dosya or {}
+    token = ayar_degeri(d, "ALCA_DEVICE_TOKEN")[1] or None
+    govde = read_config_cache(yol, token)
+    if govde is None:
+        return None
+    temel = ayarlari_belirle(argparse.Namespace(**_KOMUT_SATIRI_YOK), dosya)
+    taban = Config(
+        crm_url="", device_token="", gpio_bcm=temel["pin"], pull_up=temel["pull_up"], pulse_edge=temel["edge"],
+        pulse_min_active_seconds=temel["min_active"], pulse_rearm_seconds=temel["rearm"],
+        pulse_max_active_seconds=temel["max_active"], pulse_min_interval_seconds=temel["min_interval"],
+        **_sure_ayarlari(d),
+    )
+    try:
+        specs, _uyarilar = reader_specs(taban, govde)
+    except ConfigError as exc:
+        print(f"Uyari: {yol} icindeki giris duzeni kullanilamiyor ({exc}); ajan da kullanmaz.")
+        return None
+    if specs[0].code is None:
+        return None
+    return [_spec_ayari(spec) for spec in specs]
+
+
+def _komut_satiri_ezer(ayar: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    sonuc = dict(ayar)
+    if args.pull_up is not None:
+        sonuc["pull_up"] = bool(args.pull_up)
+    if args.edge:
+        sonuc["edge"] = args.edge
+    for alan in ("min_active", "rearm", "max_active", "min_interval"):
+        if getattr(args, alan) is not None:
+            sonuc[alan] = float(getattr(args, alan))
+    return sonuc
+
+
+def izlenecek_pinler(
+    args: argparse.Namespace, dosya: dict[str, str] | None, girisler: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """İzlenecek pinler ve her birinin ayarı. Öncelik: komut satırı > girişin
+    agent_params'ı > ayar dosyası > öndeğer (ajanın kullandığı sırayla).
+
+    ``--pin`` yoksa: önbellekte giriş varsa hepsi, yoksa ayar dosyasındaki tek
+    pin (eski kullanım). ``--pin`` varsa yalnız o pinler; pin bir girişe
+    aitse o girişin ayarıyla.
+    """
+    tek = ayarlari_belirle(argparse.Namespace(**{**vars(args), "pin": None}), dosya)
+    tek.update(kod=None, ad="", mod="pulse")
+    pinler: list[int] = []
+    for pin in args.pin or []:
+        if pin not in pinler:
+            pinler.append(pin)
+    if not pinler:
+        if girisler:
+            return [_komut_satiri_ezer(giris, args) for giris in girisler]
+        return [tek]
+    sonuc = []
+    for pin in pinler:
+        giris = next((g for g in girisler or [] if g["pin"] == pin), None)
+        sonuc.append(_komut_satiri_ezer(giris, args) if giris else dict(tek, pin=pin))
+    return sonuc
+
+
+def pin_etiketi(ayar: dict[str, Any]) -> str:
+    if ayar.get("kod"):
+        return f"[{ayar['kod']} GPIO{ayar['pin']}] "
+    return f"[GPIO{ayar['pin']}] "
 
 
 def _asagi(deger: float, basamak: int) -> float:
@@ -671,13 +817,153 @@ def ozeti_yaz(ozet: dict[str, Any], **kwargs) -> None:
         print(satir)
 
 
-def _is_sayisini_sor() -> int | None:
+def sure_sayimi(ornekler, ayar: dict[str, Any]) -> dict[str, Any]:
+    """Süre girişi: ajanın süre süzgeci (DurationCycleDetector, tek kaynak) bu
+    kayıtta hangi çalışma dönemlerini kaydederdi."""
+    s = ayar["sure"]
+    dedektor = DurationCycleDetector(
+        active_level=pulse_active_level(ayar["edge"]),
+        start_stable_seconds=s["start_stable"],
+        stop_stable_seconds=s["stop_stable"],
+        dropout_grace_seconds=s["dropout_grace"],
+    )
+    donemler: list[float] = []
+    kisa = kopma = 0
+    for an, deger in ornekler:
+        sonuc = dedektor.feed(deger, an)
+        if sonuc and sonuc["event"] == "stopped":
+            if sonuc["elapsed_seconds"] >= s["min_duration"]:
+                donemler.append(sonuc["elapsed_seconds"])
+                kopma += sonuc["ignored_dropout_count"]
+            else:
+                kisa += 1
+    return {"donemler": donemler, "kisa": kisa, "kopma": kopma, "suruyor": dedektor.active_started_at is not None}
+
+
+def sure_ozeti_satirlari(
+    sonuc: dict[str, Any], *, sure: float, ham_sayi: int, ayar: dict[str, Any], kesildi: bool = False
+) -> list[str]:
+    s = ayar["sure"]
+    satirlar = ["", f"--- OZET ({int(sure // 60)} dk {int(sure % 60)} sn) ---"]
+    satirlar.append(f"Ham sinyal ({ayar['edge']}) SAYILDI: {ham_sayi}   <- makine KAPALIYKEN bu 0 olmali")
+    if kesildi:
+        satirlar.append(
+            f"Sinyal cok sik degisti ({MAKS_ORNEK // 2}+ degisim). Bu bir ayar degil kablolama sorunu. "
+            "README 'Kablolama kontrol listesi' 3-6. maddeler."
+        )
+        return satirlar
+    donemler = sonuc["donemler"]
+    satirlar.append(
+        f"Ajan bu ayarla {len(donemler)} calisma donemi kaydederdi, toplam {sum(donemler):.1f} sn   "
+        f"[start_stable={_yaz(s['start_stable'])} stop_stable={_yaz(s['stop_stable'])} "
+        f"dropout_grace={_yaz(s['dropout_grace'])} min_duration={_yaz(s['min_duration'])}]"
+    )
+    if donemler:
+        satirlar.append(
+            f"  en kisa {min(donemler):.1f} sn, ortanca {statistics.median(donemler):.1f} sn, en uzun {max(donemler):.1f} sn"
+        )
+    if sonuc["kopma"]:
+        satirlar.append(f"  calisma icinde yutulan kisa kopma: {sonuc['kopma']} (dropout_grace'ten kisa; calismayi bolmedi)")
+    if sonuc["kisa"]:
+        satirlar.append(f"  min_duration'dan kisa oldugu icin kaydedilmeyen: {sonuc['kisa']}")
+    if sonuc["suruyor"]:
+        satirlar.append("  Olcum bittiginde makine calisiyordu: o donem burada sayilmadi (ajan makine durunca kaydeder).")
+    satirlar.append(
+        "Sure girisinde vurus ayari onerilmez. Makine KAPALIYKEN 0 donem, calisirken her gercek calisma TEK donem olmali."
+    )
+    return satirlar
+
+
+class PinIzleyici:
+    """Bir pinin canlı görüntüsü (her ham değişim, ajanın kararı) ve kaydı.
+
+    Tek pinde ``etiket`` boştur ve çıktı eskisiyle aynıdır; çok pinde her satır
+    pinin etiketiyle başlar.
+    """
+
+    def __init__(self, ayar: dict[str, Any], pin, *, debounce: float, baslangic: float, etiket: str = ""):
+        self.ayar = ayar
+        self.pin = pin
+        self.debounce = debounce
+        self.etiket = etiket
+        self.active_level = pulse_active_level(ayar["edge"])
+        self.sure_modu = ayar.get("mod") == "duration"
+        self.ajan = PulseCycleDetector(
+            active_level=self.active_level,
+            min_active_seconds=ayar["min_active"],
+            rearm_seconds=ayar["rearm"],
+            max_active_seconds=ayar["max_active"],
+            min_interval_seconds=ayar["min_interval"],
+        )
+        self.sure_ajani = None
+        if self.sure_modu:
+            s = ayar["sure"]
+            self.sure_ajani = DurationCycleDetector(
+                active_level=self.active_level,
+                start_stable_seconds=s["start_stable"],
+                stop_stable_seconds=s["stop_stable"],
+                dropout_grace_seconds=s["dropout_grace"],
+            )
+        self.last = bool(pin.value)
+        self.ham_sayi = 0
+        self.ajan_sayisi = 0
+        self.last_counted = float("-inf")
+        self.aktif_basladi = baslangic if self.last == self.active_level else None
+        self.kayit = OrnekKaydi()
+
+    def oku(self) -> None:
+        e = self.etiket
+        value = bool(self.pin.value)
+        now = time.monotonic()
+        self.kayit.ekle(now, value)
+        ajan_sonucu = None if self.sure_modu else self.ajan.feed(value, now)
+        sure_sonucu = self.sure_ajani.feed(value, now) if self.sure_ajani else None
+
+        if value != self.last:
+            edge = "rising" if value else "falling"
+            if value == self.active_level:
+                self.aktif_basladi = now
+            elif self.aktif_basladi is not None:
+                print(f"{e}  aktif sure: {now - self.aktif_basladi:.4f} sn", flush=True)
+                self.aktif_basladi = None
+            self.last = value
+            should_count = self.ayar["edge"] == "both" or self.ayar["edge"] == edge
+            counted = False
+            if should_count and now - self.last_counted >= self.debounce:
+                self.ham_sayi += 1
+                self.last_counted = now
+                counted = True
+            print(
+                f"{e}[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] value={int(value)} edge={edge} "
+                f"count={self.ham_sayi}{' SAYILDI' if counted else ''}",
+                flush=True,
+            )
+
+        if ajan_sonucu:
+            if ajan_sonucu.get("accepted"):
+                self.ajan_sayisi += 1
+                print(f"{e}  -> AJAN SAYARDI #{self.ajan_sayisi} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
+            else:
+                neden = NEDENLER.get(ajan_sonucu["reason"], ajan_sonucu["reason"])
+                print(f"{e}  -> ajan saymazdi: {neden} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
+        if sure_sonucu and sure_sonucu["event"] == "started":
+            print(f"{e}  -> AJAN SUREYI BASLATIRDI", flush=True)
+        elif sure_sonucu and sure_sonucu["event"] == "stopped":
+            gecen = sure_sonucu["elapsed_seconds"]
+            if gecen >= self.ayar["sure"]["min_duration"]:
+                self.ajan_sayisi += 1
+                print(f"{e}  -> AJAN KAYDEDERDI #{self.ajan_sayisi}: {gecen:.1f} sn calisma", flush=True)
+            else:
+                print(f"{e}  -> ajan kaydetmezdi: {gecen:.2f} sn, min_duration'dan kisa", flush=True)
+
+
+def _is_sayisini_sor(etiket: str = "") -> int | None:
     """Ctrl+C'den sonra gerçek iş sayısını sorar; terminal yoksa ya da geçilirse None."""
     try:
         if sys.stdin is None or not sys.stdin.isatty():
             return None
         print()
-        cevap = input("Bu olcumde makine gercekte kac is yapti? (makine kapaliysa 0, bilmiyorsaniz Enter): ")
+        cevap = input(f"{etiket}Bu olcumde makine gercekte kac is yapti? (makine kapaliysa 0, bilmiyorsaniz Enter): ")
     except (EOFError, KeyboardInterrupt, OSError, ValueError):
         return None
     cevap = cevap.strip()
@@ -691,21 +977,55 @@ def _is_sayisini_sor() -> int | None:
     return sayi if sayi >= 0 else None
 
 
-def _is_sayisi_arg(deger: str) -> int:
-    try:
-        sayi = int(deger)
-    except ValueError:
-        raise argparse.ArgumentTypeError("tam sayi olmali (ornek: 20)") from None
-    if sayi < 0:
-        raise argparse.ArgumentTypeError("0 ya da daha buyuk olmali")
-    return sayi
+def _is_sayisi_arg(deger: str) -> list[int]:
+    """``20`` ya da pin başına ``20,80`` (izlenen pinlerin sırasıyla)."""
+    sayilar = []
+    for parca in deger.split(","):
+        try:
+            sayi = int(parca.strip())
+        except ValueError:
+            raise argparse.ArgumentTypeError("tam sayi olmali (ornek: 20, cok pinde 20,80)") from None
+        if sayi < 0:
+            raise argparse.ArgumentTypeError("0 ya da daha buyuk olmali")
+        sayilar.append(sayi)
+    return sayilar
+
+
+def _pin_arg(deger: str) -> list[int]:
+    """``17`` ya da ``17,22``."""
+    pinler = []
+    for parca in deger.split(","):
+        try:
+            pin = int(parca.strip())
+        except ValueError:
+            raise argparse.ArgumentTypeError("BCM pin numarasi olmali (ornek: 27, cok pinde 17,22)") from None
+        if pin not in GPIO_TO_PHYSICAL_PIN:
+            raise argparse.ArgumentTypeError(f"GPIO{pin} gecerli bir BCM pini degil (0-27)")
+        pinler.append(pin)
+    return pinler
+
+
+def is_sayilarini_dagit(sayilar: list[int] | None, adet: int) -> list[int | None]:
+    """Komut satırındaki iş sayıları pin başına: tek değer her pine, yoksa sırayla."""
+    if sayilar is None:
+        return [None] * adet
+    if len(sayilar) == 1:
+        return sayilar * adet
+    if len(sayilar) != adet:
+        raise SystemExit(
+            f"--is-sayisi {len(sayilar)} deger, izlenen pin {adet}: ya tek deger (her pine) ya da pin sayisi kadar "
+            "deger verin (pinlerin ekrandaki sirasiyla)."
+        )
+    return list(sayilar)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AL-CA ERP GPIO sinyal teshisi ve olcume dayali ayar onerisi")
     parser.add_argument(
-        "--pin", type=int, default=None,
-        help=f"BCM GPIO pin. Fiziksel pin 13 icin 27. Verilmezse ayar dosyasindan, o da yoksa {VARSAYILAN_PIN}.",
+        "--pin", type=_pin_arg, action="append", default=None,
+        help=f"BCM GPIO pin. Fiziksel pin 13 icin 27. Birden fazla: --pin 17,22 ya da --pin 17 --pin 22. "
+             f"Verilmezse: cihaz cok girisliyse (CRM'den gelen son duzen) butun girisler, degilse ayar "
+             f"dosyasindaki pin, o da yoksa {VARSAYILAN_PIN}.",
     )
     parser.add_argument("--pull-up", dest="pull_up", action="store_const", const=True, default=None,
                         help="GPIO ic pull-up kullan.")
@@ -725,104 +1045,97 @@ def main() -> int:
     parser.add_argument(
         "--is-sayisi", type=_is_sayisi_arg, default=None,
         help="Olcum boyunca makinenin gercekte yaptigi is sayisi (siz sayin; makine kapali denemede 0). "
-             "Verilirse arac ajanin dogru sayip saymadigini soyler; verilmezse cikista sorulur.",
+             "Verilirse arac ajanin dogru sayip saymadigini soyler; verilmezse cikista sorulur. Cok pinde "
+             "tek deger her pine gecer, pin basina ayri: 20,80 (ekrandaki pin sirasiyla).",
     )
     parser.add_argument("--ayar-dosyasi", default=ENV_DOSYASI, help="Ajanin ayar dosyasi.")
+    parser.add_argument(
+        "--cihaz-ayari", default=None,
+        help="Ajanin CRM'den aldigi giris duzeni onbellegi. Verilmezse kuyruk dosyasinin yanindaki "
+             "(machine_events.sqlite3.config.json).",
+    )
     args = parser.parse_args()
+    args.pin = [pin for liste in args.pin for pin in liste] if args.pin else None
 
     dosya = ayar_dosyasini_oku(Path(args.ayar_dosyasi))
     if dosya is None:
         print(f"Not: {args.ayar_dosyasi} okunamadi (sudo ile calistirin); ajanin ondegerleri kullaniliyor.")
     else:
         print(f"Ayarlar {args.ayar_dosyasi} dosyasindan okundu; komut satiri onlari ezer.")
-    ayar = ayarlari_belirle(args, dosya)
+    yol = cihaz_ayari_yolu(args, dosya)
+    girisler = cihaz_girisleri(yol, dosya)
+    if girisler:
+        print(
+            f"Cihaz cok girisli (ajanin CRM'den aldigi son duzen: {yol}): "
+            + ", ".join(f"{g['kod']}=GPIO{g['pin']} {g['mod']}" for g in girisler)
+            + ("." if args.pin else ". Hepsi birlikte izleniyor; tek pin icin --pin N.")
+        )
+    ayarlar = izlenecek_pinler(args, dosya, girisler)
+    cok_pin = len(ayarlar) > 1
+    is_sayilari = is_sayilarini_dagit(args.is_sayisi, len(ayarlar))
 
-    try:
-        pin = DigitalInputDevice(ayar["pin"], pull_up=ayar["pull_up"])
-    except Exception as exc:  # noqa: BLE001 (gpiozero arka uca gore farkli hata verir)
-        raise SystemExit(
-            f"GPIO{ayar['pin']} acilamadi: {exc}\n"
-            "Ajan servisi calisiyorsa once durdurun:  sudo systemctl stop alca-pi-agent"
-        ) from None
+    pinler = []
+    for ayar in ayarlar:
+        try:
+            pinler.append(DigitalInputDevice(ayar["pin"], pull_up=ayar["pull_up"]))
+        except Exception as exc:  # noqa: BLE001 (gpiozero arka uca gore farkli hata verir)
+            raise SystemExit(
+                f"GPIO{ayar['pin']} acilamadi: {exc}\n"
+                "Ajan servisi calisiyorsa once durdurun:  sudo systemctl stop alca-pi-agent"
+            ) from None
 
-    active_level = pulse_active_level(ayar["edge"])
-    ajan = PulseCycleDetector(
-        active_level=active_level,
-        min_active_seconds=ayar["min_active"],
-        rearm_seconds=ayar["rearm"],
-        max_active_seconds=ayar["max_active"],
-        min_interval_seconds=ayar["min_interval"],
-    )
-
-    last = bool(pin.value)
-    ham_sayi = 0
-    ajan_sayisi = 0
-    last_counted = float("-inf")
     baslangic = time.monotonic()
-    aktif_basladi = baslangic if last == active_level else None
-    kayit = OrnekKaydi()
-
-    print(
-        f"GPIO{ayar['pin']} izleniyor. pull_up={str(ayar['pull_up']).lower()} edge={ayar['edge']} "
-        f"initial={int(last)} poll={args.poll}s debounce={args.debounce}s. Ctrl+C ile cik ve ozeti gor.",
-        flush=True,
-    )
+    izleyiciler = [
+        PinIzleyici(ayar, pin, debounce=args.debounce, baslangic=baslangic, etiket=pin_etiketi(ayar) if cok_pin else "")
+        for ayar, pin in zip(ayarlar, pinler)
+    ]
+    for iz in izleyiciler:
+        tur = (" sure girisi" if iz.sure_modu else " vurus girisi") if cok_pin else ""
+        print(
+            f"{iz.etiket}GPIO{iz.ayar['pin']} izleniyor{tur}. pull_up={str(iz.ayar['pull_up']).lower()} "
+            f"edge={iz.ayar['edge']} initial={int(iz.last)} poll={args.poll}s debounce={args.debounce}s. "
+            "Ctrl+C ile cik ve ozeti gor.",
+            flush=True,
+        )
 
     try:
         while True:
-            value = bool(pin.value)
-            now = time.monotonic()
-            kayit.ekle(now, value)
-            ajan_sonucu = ajan.feed(value, now)
-
-            if value != last:
-                edge = "rising" if value else "falling"
-                if value == active_level:
-                    aktif_basladi = now
-                elif aktif_basladi is not None:
-                    print(f"  aktif sure: {now - aktif_basladi:.4f} sn", flush=True)
-                    aktif_basladi = None
-                last = value
-                should_count = ayar["edge"] == "both" or ayar["edge"] == edge
-                counted = False
-                if should_count and now - last_counted >= args.debounce:
-                    ham_sayi += 1
-                    last_counted = now
-                    counted = True
-                print(
-                    f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] value={int(value)} edge={edge} "
-                    f"count={ham_sayi}{' SAYILDI' if counted else ''}",
-                    flush=True,
-                )
-
-            if ajan_sonucu:
-                if ajan_sonucu.get("accepted"):
-                    ajan_sayisi += 1
-                    print(f"  -> AJAN SAYARDI #{ajan_sayisi} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
-                else:
-                    neden = NEDENLER.get(ajan_sonucu["reason"], ajan_sonucu["reason"])
-                    print(f"  -> ajan saymazdi: {neden} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
+            for iz in izleyiciler:
+                iz.oku()
             time.sleep(args.poll)
     except KeyboardInterrupt:
         pass
 
     sure = time.monotonic() - baslangic
-    ornekler = kayit.bitir()
-    is_sayisi = args.is_sayisi if args.is_sayisi is not None else _is_sayisini_sor()
-    ozet = olcum_ozeti(olcum_parcalari(ornekler, active_level))
-    onerilen_sayi = None
-    if ozet["oneri"] and not kayit.kesildi and is_sayisi != 0:
-        onerilen_sayi = ajan_sayimi(ornekler, oneri_ayari(ayar, ozet["oneri"]))
-    ozeti_yaz(
-        ozet,
-        sure=sure,
-        ham_sayi=ham_sayi,
-        ajan_sayisi=ajan_sayisi,
-        onerilen_sayi=onerilen_sayi,
-        ayar=ayar,
-        is_sayisi=is_sayisi,
-        kesildi=kayit.kesildi,
-    )
+    for iz, is_sayisi in zip(izleyiciler, is_sayilari):
+        ornekler = iz.kayit.bitir()
+        if cok_pin:
+            ad = f" '{iz.ayar['ad']}'" if iz.ayar.get("ad") else ""
+            print()
+            print(f"=== {iz.etiket.strip()}{ad} {'sure girisi' if iz.sure_modu else 'vurus girisi'} ===")
+        if iz.sure_modu:
+            # Süre girişinde iş sayısı ve vuruş önerisi yoktur.
+            for satir in sure_ozeti_satirlari(
+                sure_sayimi(ornekler, iz.ayar), sure=sure, ham_sayi=iz.ham_sayi, ayar=iz.ayar, kesildi=iz.kayit.kesildi,
+            ):
+                print(satir)
+            continue
+        if args.is_sayisi is None:
+            is_sayisi = _is_sayisini_sor(iz.etiket)
+        ozet = olcum_ozeti(olcum_parcalari(ornekler, iz.active_level))
+        onerilen_sayi = None
+        if ozet["oneri"] and not iz.kayit.kesildi and is_sayisi != 0:
+            onerilen_sayi = ajan_sayimi(ornekler, oneri_ayari(iz.ayar, ozet["oneri"]))
+        ozeti_yaz(
+            ozet,
+            sure=sure,
+            ham_sayi=iz.ham_sayi,
+            ajan_sayisi=iz.ajan_sayisi,
+            onerilen_sayi=onerilen_sayi,
+            ayar=iz.ayar,
+            is_sayisi=is_sayisi,
+            kesildi=iz.kayit.kesildi,
+        )
     return 0
 
 

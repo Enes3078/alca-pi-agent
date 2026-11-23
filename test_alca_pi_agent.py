@@ -1383,6 +1383,7 @@ class EskiOnekTests(unittest.TestCase):
         "SEND_RETRY_BASE_SECONDS": "6",
         "SEND_RETRY_VALIDATION_SECONDS": "61",
         "SEND_RETRY_MAX_SECONDS": "301",
+        "CONFIG_REFRESH_SECONDS": "120",
     }
 
     @staticmethod
@@ -1555,6 +1556,835 @@ class EskiOnekTests(unittest.TestCase):
              "measured_by_version", "host", "note", "idempotency_key"},
         )
         self.assertEqual(config.endpoint, "https://x.test/api/production/pi/events/")
+
+
+# ---------------------------------------------------------------------------
+# 2026-11: çok girişli (çok portlu) cihaz
+#
+# Bir Pi bir makinede 2+ portu okur; girişler (pin, mod, agent_params) CRM'den
+# gelir (/api/production/pi/config/), sunucu onları formülle birleştirir. CRM'de
+# giriş yoksa, sunucu bu adresi bilmiyorsa (404/405) ya da açılışta sunucuya
+# ulaşılamıyor ve önbellek yoksa ajan ESKİSİ GİBİ tek pinle sayar.
+# ---------------------------------------------------------------------------
+
+import queue as kuyruk_modulu
+import time
+from dataclasses import replace
+
+from alca_pi_agent import (
+    AGENT_PARAMS,
+    ESKI_SUNUCU_SURUMU,
+    ConfigError,
+    DeviceConfigSource,
+    FetchResult,
+    ReaderSupervisor,
+    config_cache_path,
+    fetch_device_config,
+    legacy_spec,
+    parse_agent_params,
+    read_config_cache,
+    reader_specs,
+    run_supervisor,
+    token_fingerprint,
+    write_config_cache,
+)
+
+GIZLI_TOKEN = "gizli-cihaz-tokeni-7f3a9c"
+
+
+def _taban(**degerler):
+    return Config(crm_url="https://ornek.test", device_token=GIZLI_TOKEN, **degerler)
+
+
+def _giris(kod, pin, mod="pulse", **params):
+    return {"code": kod, "name": f"Giris {kod}", "gpio_bcm": pin, "mode": mod, "agent_params": params}
+
+
+def _govde(*girisler, surum="a1b2c3"):
+    return {"device": {"name": "Pres 1", "measurement_mode": "pulse"}, "inputs": list(girisler), "config_version": surum}
+
+
+def _cevap(status_code, govde=None, text=None):
+    if text is None:
+        text = json.dumps(govde) if govde is not None else ""
+    return types.SimpleNamespace(status_code=status_code, text=text, headers={})
+
+
+class _Oturum:
+    """requests.Session yerine: sıradaki cevabı (ya da hatayı) verir, istekleri kaydeder."""
+
+    def __init__(self, *cevaplar):
+        self.cevaplar = list(cevaplar)
+        self.istekler = []
+
+    def post(self, url, json, timeout):  # noqa: A002 (requests imzası)
+        self.istekler.append((url, json, timeout))
+        cevap = self.cevaplar.pop(0) if len(self.cevaplar) > 1 else self.cevaplar[0]
+        if isinstance(cevap, BaseException):
+            raise cevap
+        return cevap
+
+
+class CihazAyariIstegiTests(unittest.TestCase):
+    def test_istek_adresi_ve_govdesi(self):
+        oturum = _Oturum(_cevap(200, _govde(_giris("a", 17))))
+        sonuc = fetch_device_config(_taban(), oturum)
+        self.assertEqual(sonuc.kind, "config")
+        self.assertEqual(sonuc.body["config_version"], "a1b2c3")
+        url, govde, sure = oturum.istekler[0]
+        self.assertEqual(url, "https://ornek.test/api/production/pi/config/")
+        self.assertEqual(govde, {"token": GIZLI_TOKEN})
+        self.assertEqual(sure, 5.0)
+
+    def test_eski_sunucu_404_405(self):
+        for kod in (404, 405):
+            with self.subTest(kod=kod):
+                self.assertEqual(fetch_device_config(_taban(), _Oturum(_cevap(kod, text="Not Found"))).kind, "legacy_server")
+
+    def test_hatalar_tokeni_yazmaz(self):
+        for cevap in (
+            _cevap(403, {"detail": "Geçersiz cihaz erişim anahtarı."}),
+            _cevap(500, text=f"hata: token={GIZLI_TOKEN}"),
+            _cevap(200, text="<html>"),
+            _cevap(200, text="[1, 2]"),
+            alca_pi_agent.requests.RequestException(f"https://ornek.test baglanamadi {GIZLI_TOKEN}"),
+        ):
+            with self.subTest(cevap=cevap):
+                sonuc = fetch_device_config(_taban(), _Oturum(cevap))
+                self.assertEqual(sonuc.kind, "error")
+                self.assertTrue(sonuc.detail)
+                self.assertNotIn(GIZLI_TOKEN, sonuc.detail)
+        self.assertIn("403", fetch_device_config(_taban(), _Oturum(_cevap(403, {}))).detail)
+
+
+class AgentParamsTests(unittest.TestCase):
+    def test_her_anahtar_bir_ortam_ayarina_ve_config_alanina_karsilik_gelir(self):
+        # 1:1 eşleme: agent_params anahtarı = ortam adı (ALCA_ öneksiz, küçük harf) = Config alanı.
+        alanlar = {alan.name for alan in fields(Config)}
+        okunan = set(re.findall(r'env\(\s*"ALCA_([A-Z_]+)"', (BURASI / "alca_pi_agent.py").read_text(encoding="utf-8")))
+        for anahtar in AGENT_PARAMS:
+            with self.subTest(anahtar=anahtar):
+                self.assertIn(anahtar, alanlar)
+                self.assertIn(anahtar.upper(), okunan)
+
+    def test_degerler_okunur_ortam_adi_da_kabul_edilir(self):
+        degerler, uyarilar = parse_agent_params({
+            "pulse_edge": "FALLING", "ALCA_PULSE_REARM_SECONDS": "0.35", "pull_up": "true",
+            "pulse_min_active_seconds": 0.05, "daily_reset": False, "duration_active_level": "low",
+            "duration_dropout_grace_seconds": 2,
+        })
+        self.assertEqual(degerler, {
+            "pulse_edge": "falling", "pulse_rearm_seconds": 0.35, "pull_up": True, "pulse_min_active_seconds": 0.05,
+            "daily_reset": False, "duration_active_level": "low", "duration_dropout_grace_seconds": 2.0,
+        })
+        self.assertEqual(uyarilar, [])
+
+    def test_bilinmeyen_anahtar_yok_sayilir_ve_yazilir(self):
+        degerler, uyarilar = parse_agent_params(
+            {"carpan": 4, "bounce_seconds": 0.2, "gpio_bcm": 5, "pulse_edge": "rising"}, etiket="giris a: ",
+        )
+        self.assertEqual(degerler, {"pulse_edge": "rising"})
+        self.assertEqual(len(uyarilar), 3)
+        self.assertTrue(all(u.startswith("giris a: agent_params.") for u in uyarilar))
+        self.assertIn("carpan", " ".join(uyarilar))
+
+    def test_bozuk_deger_reddedilir(self):
+        for params in ({"pulse_edge": "yukari"}, {"pulse_rearm_seconds": "cok"}, {"pulse_rearm_seconds": -1},
+                       {"pull_up": "belki"}, {"pulse_min_active_seconds": True}, {"poll_interval_seconds": 0},
+                       {"pulse_max_active_seconds": float("nan")}, {"pulse_edge": "rising", "ALCA_PULSE_EDGE": "falling"},
+                       ["pulse_edge"]):
+            with self.subTest(params=params), self.assertRaises(ConfigError):
+                parse_agent_params(params)
+
+
+class GirisDuzeniTests(unittest.TestCase):
+    """reader_specs: sunucu cevabından okuyucular."""
+
+    def test_giris_yoksa_tek_pin_eski_ayarla(self):
+        taban = _taban(gpio_bcm=27, measurement_mode="duration")
+        for govde in ({"inputs": []}, {"inputs": None}, {}, _govde()):
+            with self.subTest(govde=govde):
+                specs, uyarilar = reader_specs(taban, govde)
+                self.assertEqual(specs, [legacy_spec(taban)])
+                self.assertIs(specs[0].config, taban)
+                self.assertEqual(uyarilar, [])
+
+    def test_iki_vurus_bir_sure_girisi(self):
+        taban = _taban(gpio_bcm=27, pulse_rearm_seconds=0.3, duration_dropout_grace_seconds=2.0)
+        specs, _ = reader_specs(taban, _govde(
+            _giris("a", 17), _giris("b", 22, pulse_edge="falling", pull_up=True), _giris("c", 23, "duration"),
+        ))
+        self.assertEqual([(s.code, s.config.gpio_bcm, s.config.measurement_mode) for s in specs],
+                         [("a", 17, "pulse"), ("b", 22, "pulse"), ("c", 23, "duration")])
+        a, b, c = (s.config for s in specs)
+        # Verilmeyen ayar ortamdan (env dosyası), verilen agent_params'tan.
+        self.assertEqual((a.pulse_edge, a.pull_up, a.pulse_rearm_seconds), ("rising", False, 0.3))
+        self.assertEqual((b.pulse_edge, b.pull_up, b.pulse_rearm_seconds), ("falling", True, 0.3))
+        self.assertEqual(c.duration_dropout_grace_seconds, 2.0)
+        # Cihaz düzeyindeki ayarlar her girişte aynı.
+        self.assertTrue(all(s.config.device_token == GIZLI_TOKEN and s.config.queue_db == taban.queue_db for s in specs))
+
+    def test_kullanilamaz_duzen_butunuyle_reddedilir(self):
+        for girisler in (
+            [_giris("a", 17), _giris("b", 17)],          # aynı pin iki kez sayılırdı
+            [_giris("a", 17), _giris("a", 22)],          # aynı kod
+            [_giris("a", 40)],                           # BCM pini değil
+            [_giris("a", True)],
+            [_giris("a", 17, "sayac")],
+            [_giris("", 17)],
+            [_giris("a b", 17)],
+            [_giris("a", 17, pulse_edge="yukari")],
+            ["a"],
+        ):
+            with self.subTest(girisler=girisler), self.assertRaises(ConfigError):
+                reader_specs(_taban(), {"inputs": girisler})
+        with self.assertRaises(ConfigError):
+            reader_specs(_taban(), {"inputs": {"a": 17}})
+
+    def test_riskli_pin_uyarilir_ama_kullanilir(self):
+        specs, uyarilar = reader_specs(_taban(), _govde(_giris("a", 2)))
+        self.assertEqual(specs[0].config.gpio_bcm, 2)
+        self.assertIn("I2C", " ".join(uyarilar))
+
+    def test_ad_degisimi_okuyucuyu_yeniden_baslatmaz(self):
+        bir = reader_specs(_taban(), _govde(_giris("a", 17)))[0][0]
+        iki = reader_specs(_taban(), _govde({**_giris("a", 17), "name": "Yeni ad"}))[0][0]
+        self.assertEqual(bir, iki)
+
+
+class CihazAyariKaynagiTests(unittest.TestCase):
+    """DeviceConfigSource: açılış, sürüm değişimi, önbellek."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.queue_db = Path(self._tmp.name) / "machine_events.sqlite3"
+        self.cache = config_cache_path(self.queue_db)
+        self.cikti = io.StringIO()
+        sessiz = contextlib.ExitStack()
+        sessiz.enter_context(contextlib.redirect_stdout(self.cikti))
+        sessiz.enter_context(contextlib.redirect_stderr(self.cikti))
+        self.addCleanup(sessiz.close)
+
+    def _kaynak(self, token=GIZLI_TOKEN):
+        return DeviceConfigSource(Config(crm_url="https://ornek.test", device_token=token, gpio_bcm=27,
+                                         queue_db=self.queue_db), cache_path=self.cache)
+
+    @staticmethod
+    def _sonuclar(*sonuclar):
+        q = kuyruk_modulu.Queue()
+        for sonuc in sonuclar:
+            q.put(sonuc)
+        return q
+
+    def test_onbellek_kuyruk_dosyasinin_yaninda(self):
+        self.assertEqual(self.cache, self.queue_db.with_name("machine_events.sqlite3.config.json"))
+
+    def test_eski_sunucu_tek_pin(self):
+        plan = self._kaynak().boot_plan(self._sonuclar(FetchResult("legacy_server", None, "HTTP 404")), wait_seconds=0)
+        self.assertTrue(plan.legacy)
+        self.assertEqual(plan.version, ESKI_SUNUCU_SURUMU)
+        self.assertEqual(plan.specs[0].config.gpio_bcm, 27)
+
+    def test_girissiz_cevap_tek_pin(self):
+        plan = self._kaynak().boot_plan(self._sonuclar(FetchResult("config", _govde(), "")), wait_seconds=0)
+        self.assertTrue(plan.legacy)
+
+    def test_ulasilamiyorsa_ve_onbellek_yoksa_tek_pin(self):
+        plan = self._kaynak().boot_plan(self._sonuclar(FetchResult("error", None, "baglanti hatasi")), wait_seconds=0)
+        self.assertTrue(plan.legacy)
+        self.assertIsNone(plan.version)
+        # Cevap hiç gelmezse de (DNS takıldı) sayım beklemeden tek pinle başlar.
+        plan = self._kaynak().boot_plan(self._sonuclar(), wait_seconds=0)
+        self.assertTrue(plan.legacy)
+        self.assertFalse(self.cache.exists())
+
+    def test_cok_girisli_duzen_ve_onbellek(self):
+        kaynak = self._kaynak()
+        plan = kaynak.boot_plan(self._sonuclar(FetchResult("config", _govde(_giris("a", 17), _giris("b", 22)), "")),
+                                wait_seconds=0)
+        self.assertFalse(plan.legacy)
+        self.assertEqual([s.code for s in plan.specs], ["a", "b"])
+        self.assertEqual(plan.source, "sunucu")
+        # Önbellek token taşımaz, yalnız özetini.
+        metin = self.cache.read_text(encoding="utf-8")
+        self.assertNotIn(GIZLI_TOKEN, metin)
+        self.assertEqual(json.loads(metin)["token_fingerprint"], token_fingerprint(GIZLI_TOKEN))
+
+        # Yeniden açılış, sunucu yok: önbellekteki düzen HEMEN (sunucu beklenmez).
+        yeniden = self._kaynak()
+        plan2 = yeniden.boot_plan(self._sonuclar(), wait_seconds=30)
+        self.assertEqual(plan2.source, "onbellek")
+        self.assertEqual(plan2.specs, plan.specs)
+        # Sunucunun aynı sürümlü cevabı düzeni değiştirmez.
+        self.assertIsNone(yeniden.handle(FetchResult("config", _govde(_giris("a", 17), _giris("b", 22)), "")))
+
+    def test_baska_cihazin_onbellegi_kullanilmaz(self):
+        write_config_cache(self.cache, "baska-token", _govde(_giris("a", 17)))
+        self.assertIsNone(read_config_cache(self.cache, GIZLI_TOKEN))
+        self.assertTrue(self._kaynak().boot_plan(self._sonuclar(), wait_seconds=0).legacy)
+
+    def test_bozuk_onbellek_tek_pine_duser(self):
+        self.cache.write_text("{bozuk", encoding="utf-8")
+        self.assertTrue(self._kaynak().boot_plan(self._sonuclar(), wait_seconds=0).legacy)
+
+    def test_surum_degisince_yeni_duzen_degismezse_yok(self):
+        kaynak = self._kaynak()
+        kaynak.boot_plan(self._sonuclar(FetchResult("legacy_server", None, "HTTP 404")), wait_seconds=0)
+        v1 = FetchResult("config", _govde(_giris("a", 17), surum="v1"), "")
+        plan = kaynak.handle(v1)
+        self.assertEqual([s.code for s in plan.specs], ["a"])
+        self.assertIsNone(kaynak.handle(v1))
+        self.assertIsNone(kaynak.handle(FetchResult("error", None, "HTTP 502: Bad Gateway")))
+        plan = kaynak.handle(FetchResult("config", _govde(_giris("a", 17), _giris("b", 22), surum="v2"), ""))
+        self.assertEqual([s.code for s in plan.specs], ["a", "b"])
+        # CRM'de girişler silinince tek pinli düzene dönülür.
+        self.assertTrue(kaynak.handle(FetchResult("config", _govde(surum="v3"), "")).legacy)
+        # Sunucu eski sürüme dönerse (404) de.
+        kaynak.handle(FetchResult("config", _govde(_giris("a", 17), surum="v4"), ""))
+        self.assertTrue(kaynak.handle(FetchResult("legacy_server", None, "HTTP 404")).legacy)
+
+    def test_kullanilamaz_surum_mevcut_duzeni_korur_ve_bir_kez_yazilir(self):
+        kaynak = self._kaynak()
+        kaynak.handle(FetchResult("config", _govde(_giris("a", 17), surum="v1"), ""))
+        bozuk = FetchResult("config", _govde(_giris("a", 17), _giris("b", 17), surum="v2"), "")
+        self.assertIsNone(kaynak.handle(bozuk))
+        self.assertIsNone(kaynak.handle(bozuk))
+        self.assertEqual(kaynak.version, "v1")
+        self.assertEqual(self.cikti.getvalue().count("GPIO17 iki giriste"), 1)
+        self.assertEqual(read_config_cache(self.cache, GIZLI_TOKEN)["config_version"], "v1")
+
+    def test_surumsuz_cevapta_icerikten_surum(self):
+        kaynak = self._kaynak()
+        govde = {"inputs": [_giris("a", 17)]}
+        self.assertIsNotNone(kaynak.handle(FetchResult("config", govde, "")))
+        self.assertIsNone(kaynak.handle(FetchResult("config", dict(govde), "")))
+        self.assertIsNotNone(kaynak.handle(FetchResult("config", {"inputs": [_giris("a", 22)]}, "")))
+
+    def test_token_hicbir_satira_yazilmaz(self):
+        kaynak = self._kaynak()
+        kaynak.boot_plan(self._sonuclar(FetchResult("error", None, "x")), wait_seconds=0)
+        for sonuc in (FetchResult("config", _govde(_giris("a", 17, bilinmeyen=GIZLI_TOKEN)), ""),
+                      FetchResult("config", _govde(_giris("a", 17), _giris("b", 17), surum="v9"), ""),
+                      FetchResult("config", _govde(_giris("a", 17, pulse_edge=GIZLI_TOKEN), surum="v10"), "")):
+            kaynak.handle(sonuc)
+        self.assertNotIn(GIZLI_TOKEN, self.cikti.getvalue())
+        self.assertIn("bilinmeyen", self.cikti.getvalue())
+
+
+class _SahtePinler:
+    """gpiozero.DigitalInputDevice yerine: pin numarasına göre sinyal, sanal saat."""
+
+    def __init__(self, sinyaller, saat):
+        self.sinyaller = sinyaller
+        self.saat = saat
+        self.acik = []
+        self.kapanan = []
+        dis = self
+
+        class Pin:
+            def __init__(self, pin, pull_up=False):
+                self.pin = pin
+                dis.acik.append(pin)
+
+            @property
+            def value(self):
+                return int(dis.sinyaller[self.pin](dis.saat[0]))
+
+            def close(self):
+                dis.kapanan.append(self.pin)
+
+        self.Pin = Pin
+
+
+class _SanalDurdurma:
+    def __init__(self, saat, bitis, *, cut=False):
+        self.saat = saat
+        self.bitis = bitis
+        self.cut_active_duration = cut
+
+    def is_set(self):
+        return self.saat[0] >= self.bitis
+
+    def wait(self, sure):
+        self.saat[0] = round(self.saat[0] + sure, 6)
+        return self.is_set()
+
+
+class _SahteZaman:
+    def __init__(self, saat):
+        self.saat = saat
+
+    def monotonic(self):
+        return self.saat[0]
+
+
+def _vurus(*baslar, aktif=0.3):
+    return lambda an: any(bas <= an < bas + aktif for bas in baslar)
+
+
+class CokGirisliOlcumTests(unittest.TestCase):
+    """Okuyucular gerçek ölçüm koduyla (run_pulse_mode / run_duration_mode)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.saat = [0.0]
+        self.kuyruk = PersistentQueue(Path(self._tmp.name) / "q.sqlite3", boot_id="t", monotonic=lambda: self.saat[0])
+
+    def _calistir(self, specs, sinyaller, bitis, *, cut=False):
+        pinler = _SahtePinler(sinyaller, self.saat)
+        with mock.patch.object(alca_pi_agent, "DigitalInputDevice", pinler.Pin), \
+                mock.patch.object(alca_pi_agent, "time", _SahteZaman(self.saat)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for spec in specs:
+                self.saat[0] = 0.0
+                alca_pi_agent.run_reader(spec, self.kuyruk, _SanalDurdurma(self.saat, bitis, cut=cut), None)
+        return pinler
+
+    def _kayitlar(self):
+        with sqlite3.connect(self.kuyruk.db_path) as conn:
+            return [json.loads(s[0]) for s in conn.execute("SELECT payload FROM events ORDER BY id")]
+
+    def test_uc_giris_etiketli_kendi_sayaciyla(self):
+        taban = _taban(gpio_bcm=27, poll_interval_seconds=0.01)
+        specs, _ = reader_specs(taban, _govde(
+            _giris("a", 17), _giris("b", 22, pulse_edge="falling"), _giris("c", 23, "duration"),
+        ))
+        sinyaller = {
+            17: _vurus(1.0, 2.0, 3.0),
+            22: lambda an: not _vurus(1.5, 3.5)(an),   # falling: boşta 1
+            23: lambda an: 2.0 <= an < 6.0,           # 4 sn çalışma
+        }
+        pinler = self._calistir(specs, sinyaller, 9.0)
+        kayitlar = self._kayitlar()
+        gruplar = {kod: [k for k in kayitlar if k["input"] == kod] for kod in ("a", "b", "c")}
+        self.assertEqual({kod: len(g) for kod, g in gruplar.items()}, {"a": 3, "b": 2, "c": 1})
+        self.assertEqual(len(kayitlar), 6)
+        # Günlük sayaç ve sıra numarası girişe ait.
+        self.assertEqual([k["counter"]["total"] for k in gruplar["a"]], [1, 2, 3])
+        self.assertEqual([k["counter"]["daily_sequence"] for k in gruplar["b"]], [1, 2])
+        self.assertAlmostEqual(gruplar["c"][0]["counter"]["total"], 4.0, delta=0.05)
+        # gpio o girişin pini; yapı bugünkü kayıtla aynı.
+        for kod, pin in (("a", 17), ("b", 22), ("c", 23)):
+            for kayit in gruplar[kod]:
+                self.assertEqual(kayit["gpio"], {"bcm": pin, "physical_pin": alca_pi_agent.GPIO_TO_PHYSICAL_PIN[pin],
+                                                 "gnd_physical_pin": 9})
+        self.assertEqual(set(gruplar["a"][0]["pulse"]), {"edge", "active_seconds", "validated_cycle"})
+        self.assertEqual(gruplar["b"][0]["pulse"]["edge"], "falling")
+        self.assertNotIn("pulse", gruplar["c"][0])
+        self.assertEqual(gruplar["c"][0]["counter"]["mode"], "duration")
+        self.assertEqual(
+            set(gruplar["c"][0]["duration"]),
+            {"started_at", "ended_at", "seconds", "is_final_chunk", "validated_cycle", "ignored_dropout_count",
+             "ignored_dropout_seconds", "dropout_grace_seconds"},
+        )
+        # Kayıt anahtarı benzersiz ve giriş kodunu taşır.
+        anahtarlar = [k["idempotency_key"] for k in kayitlar]
+        self.assertEqual(len(set(anahtarlar)), len(anahtarlar))
+        host = socket_gethostname()
+        for kayit in kayitlar:
+            self.assertTrue(kayit["idempotency_key"].startswith(f"{GIZLI_TOKEN[:8]}-{host}-{kayit['input']}-"))
+            self.assertLessEqual(len(kayit["idempotency_key"]), 160)
+        # Her okuyucu pinini bıraktı; eski düzenin sayaç anahtarlarına dokunulmadı.
+        self.assertEqual(sorted(pinler.kapanan), [17, 22, 23])
+        self.assertEqual(self.kuyruk.get_state("daily_total", "yok"), "yok")
+        self.assertEqual(float(self.kuyruk.get_state("input:a:daily_total")), 3.0)
+
+    def test_tek_pinli_duzen_kaydi_eskisiyle_ayni(self):
+        taban = _taban(gpio_bcm=27, poll_interval_seconds=0.01)
+        self._calistir(reader_specs(taban, {"inputs": []})[0], {27: _vurus(1.0, 2.0)}, 4.0)
+        kayitlar = self._kayitlar()
+        self.assertEqual(len(kayitlar), 2)
+        for kayit in kayitlar:
+            self.assertNotIn("input", kayit)
+            self.assertEqual(kayit["gpio"]["bcm"], 27)
+            self.assertRegex(
+                kayit["idempotency_key"],
+                rf"^{re.escape(GIZLI_TOKEN[:8])}-{re.escape(socket_gethostname())}-\d{{4}}-\d\d-\d\d-\d+-[0-9a-f]{{12}}$",
+            )
+        self.assertEqual([k["counter"]["total"] for k in kayitlar], [1, 2])
+        self.assertEqual(float(self.kuyruk.get_state("daily_total")), 2.0)
+
+    def test_duzen_degisince_suren_calisma_kaydedilir(self):
+        spec = reader_specs(_taban(poll_interval_seconds=0.01), _govde(_giris("c", 23, "duration")))[0][0]
+        self._calistir([spec], {23: lambda an: an >= 2.0}, 10.0, cut=True)
+        (kayit,) = self._kayitlar()
+        self.assertEqual(kayit["input"], "c")
+        self.assertIs(kayit["duration"]["cut_by_reconfigure"], True)
+        self.assertAlmostEqual(kayit["duration"]["seconds"], 8.0, delta=0.05)
+
+    def test_servis_durunca_suren_calisma_eskisi_gibi(self):
+        spec = reader_specs(_taban(poll_interval_seconds=0.01), _govde(_giris("c", 23, "duration")))[0][0]
+        self._calistir([spec], {23: lambda an: an >= 2.0}, 10.0, cut=False)
+        self.assertEqual(self._kayitlar(), [])
+
+    def test_es_zamanli_girisler_sayaci_karistirmaz(self):
+        def yaz(kod):
+            for _ in range(40):
+                enqueue_measurement(_taban(), self.kuyruk, delta=1.0, input_code=kod)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            isler = [threading.Thread(target=yaz, args=(kod,)) for kod in ("a", "b", "c")]
+            for is_ in isler:
+                is_.start()
+            for is_ in isler:
+                is_.join()
+        kayitlar = self._kayitlar()
+        for kod in ("a", "b", "c"):
+            with self.subTest(kod=kod):
+                self.assertEqual(sorted(k["counter"]["daily_sequence"] for k in kayitlar if k["input"] == kod),
+                                 list(range(1, 41)))
+        self.assertEqual(len({k["idempotency_key"] for k in kayitlar}), 120)
+
+
+def socket_gethostname():
+    import socket
+    return socket.gethostname()
+
+
+class _SahteOkuyucular:
+    """Okuyucu yerine: pini 'açar', durdurulana kadar bekler, çakışmayı kaydeder."""
+
+    def __init__(self, patlayan=()):
+        self.kilit = threading.Lock()
+        self.acik = {}
+        self.cakisma = []
+        self.gecmis = []
+        self.patlayan = set(patlayan)
+
+    def __call__(self, spec, events, stop, clock):
+        pin = spec.config.gpio_bcm
+        with self.kilit:
+            if pin in self.acik:
+                self.cakisma.append(pin)
+            self.acik[pin] = spec.key
+            self.gecmis.append(("ac", spec.key, pin))
+        try:
+            if spec.key in self.patlayan:
+                raise RuntimeError(f"GPIO{pin} mesgul")
+            stop.wait()
+        finally:
+            with self.kilit:
+                self.acik.pop(pin, None)
+                self.gecmis.append(("kapa", spec.key, pin, stop.cut_active_duration))
+
+
+class OkuyucuYoneticisiTests(unittest.TestCase):
+    def setUp(self):
+        self.okuyucular = _SahteOkuyucular()
+        self.saat = [0.0]
+        self.yonetici = ReaderSupervisor(None, runner=self.okuyucular, monotonic=lambda: self.saat[0])
+        self.addCleanup(self.yonetici.stop_all)
+        sessiz = contextlib.ExitStack()
+        sessiz.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        sessiz.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.addCleanup(sessiz.close)
+
+    def _bekle(self, kosul):
+        son = time.monotonic() + 5
+        while not kosul():
+            self.assertLess(time.monotonic(), son, "okuyucu durumu beklenen hâle gelmedi")
+            time.sleep(0.005)
+
+    def _specs(self, *girisler):
+        return reader_specs(_taban(gpio_bcm=27), _govde(*girisler))[0]
+
+    def test_degismeyen_giris_kesintisiz_degisen_yeniden_acilir(self):
+        self.yonetici.apply(self._specs())  # tek pin: GPIO27
+        self._bekle(lambda: 27 in self.okuyucular.acik)
+        # Tek pinden çok girişe: GPIO27 yeni düzende b girişi. Eski okuyucu pini
+        # bırakmadan yenisi açılmaz.
+        self.yonetici.apply(self._specs(_giris("a", 17), _giris("b", 27)))
+        self._bekle(lambda: set(self.okuyucular.acik) == {17, 27})
+        self.assertEqual(self.okuyucular.cakisma, [])
+        self.assertIn(("kapa", "", 27, True), self.okuyucular.gecmis)
+        a_is_parcacigi = self.yonetici.readers["a"].thread
+
+        # Aynı düzen: hiçbir okuyucu yeniden başlamaz.
+        self.yonetici.apply(self._specs(_giris("a", 17), _giris("b", 27)))
+        self.assertIs(self.yonetici.readers["a"].thread, a_is_parcacigi)
+        # Yalnız b'nin ayarı değişti: a kesintisiz.
+        self.yonetici.apply(self._specs(_giris("a", 17), _giris("b", 27, pulse_edge="falling")))
+        self.assertIs(self.yonetici.readers["a"].thread, a_is_parcacigi)
+        self.assertEqual(self.yonetici.readers["b"].spec.config.pulse_edge, "falling")
+        self._bekle(lambda: self.okuyucular.gecmis.count(("ac", "b", 27)) == 2)
+        # b kalktı.
+        self.yonetici.apply(self._specs(_giris("a", 17)))
+        self._bekle(lambda: set(self.okuyucular.acik) == {17})
+        self.yonetici.stop_all()
+        self.assertEqual(self.okuyucular.acik, {})
+        self.assertEqual(self.okuyucular.gecmis[-1], ("kapa", "a", 17, False))
+        self.assertEqual(self.okuyucular.cakisma, [])
+
+    def test_dusen_okuyucu_otekiler_sayarken_yeniden_baslar(self):
+        self.okuyucular.patlayan = {"b"}
+        self.yonetici.apply(self._specs(_giris("a", 17), _giris("b", 22)))
+        self._bekle(lambda: not self.yonetici.readers["b"].thread.is_alive())
+        self.yonetici.check()
+        self.assertIsNotNone(self.yonetici.readers["b"].restart_at)
+        self.yonetici.check()  # süre dolmadı
+        self.assertEqual(self.okuyucular.gecmis.count(("ac", "b", 22)), 1)
+        self.saat[0] += 5.0
+        self.okuyucular.patlayan = set()
+        self.yonetici.check()
+        self._bekle(lambda: 22 in self.okuyucular.acik)
+        self.assertEqual(self.yonetici.readers["b"].failures, 1)
+        self.assertTrue(self.yonetici.readers["a"].thread.is_alive())
+
+
+class YenidenYapilandirmaTests(unittest.TestCase):
+    """run_supervisor: açılış, sürüm değişimi, kuyruk korunur (gerçek iş parçacıkları, sahte okuyucu)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.queue_db = Path(self._tmp.name) / "machine_events.sqlite3"
+        self.config = Config(crm_url="https://ornek.test", device_token=GIZLI_TOKEN, gpio_bcm=27,
+                             queue_db=self.queue_db, timeout=0.2)
+        self.kuyruk = PersistentQueue(self.queue_db)
+        self.okuyucular = _SahteOkuyucular()
+        self.sonuclar = kuyruk_modulu.Queue()
+        self.dur = threading.Event()
+        self.cikti = io.StringIO()
+
+    def _baslat(self):
+        self.yonetici = ReaderSupervisor(self.kuyruk, runner=self.okuyucular)
+        kaynak = DeviceConfigSource(self.config, cache_path=config_cache_path(self.queue_db))
+
+        def calis():
+            with contextlib.redirect_stdout(self.cikti), contextlib.redirect_stderr(self.cikti):
+                run_supervisor(self.config, kaynak, self.yonetici, self.sonuclar, self.dur, tick=0.01)
+
+        self.is_parcacigi = threading.Thread(target=calis, daemon=True)
+        self.is_parcacigi.start()
+        self.addCleanup(self._durdur)
+
+    def _durdur(self):
+        self.dur.set()
+        self.is_parcacigi.join(timeout=5)
+
+    def _bekle(self, kosul):
+        son = time.monotonic() + 5
+        while not kosul():
+            self.assertLess(time.monotonic(), son, "beklenen duruma gelinmedi")
+            time.sleep(0.005)
+
+    def _acik(self):
+        with self.okuyucular.kilit:
+            return dict(self.okuyucular.acik)
+
+    def test_eski_sunucu_tek_pinle_eskisi_gibi(self):
+        self.sonuclar.put(FetchResult("legacy_server", None, "HTTP 404"))
+        self._baslat()
+        self._bekle(lambda: self._acik() == {27: ""})
+        self._durdur()
+        self.assertEqual(self._acik(), {})
+        self.assertIn("TEK PIN", self.cikti.getvalue())
+
+    def test_surum_degisince_yeniden_yapilandirir_kuyruk_kalir(self):
+        self.kuyruk.put({"idempotency_key": "BEKLEYEN-1"})
+        self._baslat()  # cevap yok: kısa beklemeden sonra tek pin
+        self._bekle(lambda: self._acik() == {27: ""})
+        self.sonuclar.put(FetchResult("config", _govde(_giris("a", 17), _giris("b", 22), surum="v1"), ""))
+        self._bekle(lambda: self._acik() == {17: "a", 22: "b"})
+        self.sonuclar.put(FetchResult("config", _govde(_giris("a", 17), _giris("b", 22), surum="v1"), ""))
+        self.sonuclar.put(FetchResult("config", _govde(_giris("a", 17), _giris("b", 23, "duration"), surum="v2"), ""))
+        self._bekle(lambda: self._acik() == {17: "a", 23: "b"})
+        self.assertEqual(self.okuyucular.gecmis.count(("ac", "a", 17)), 1, "değişmeyen giriş yeniden açıldı")
+        self.sonuclar.put(FetchResult("error", None, "HTTP 503"))
+        self.sonuclar.put(FetchResult("config", _govde(surum="v3"), ""))
+        self._bekle(lambda: self._acik() == {27: ""})
+        self._durdur()
+        self.assertEqual(self.okuyucular.cakisma, [])
+        self.assertEqual(self.kuyruk.peek().payload["idempotency_key"], "BEKLEYEN-1")
+        metin = self.cikti.getvalue()
+        self.assertIn("COK GIRISLI, 2 giris (surum v1", metin)
+        self.assertNotIn(GIZLI_TOKEN, metin)
+
+    def test_acilista_onbellek_ag_beklemeden(self):
+        write_config_cache(config_cache_path(self.queue_db), GIZLI_TOKEN, _govde(_giris("a", 17), surum="v7"))
+        self.config = replace(self.config, timeout=30.0)
+        self._baslat()
+        self._bekle(lambda: self._acik() == {17: "a"})
+        self.assertIn("kaynak: onbellek", self.cikti.getvalue())
+
+
+class EskiKuyrukCokGirisTests(unittest.TestCase):
+    """Eski tek pinli ajanın kuyruğa bıraktığı kayıt, çok girişli düzende de aynen gider."""
+
+    def test_eski_satir_ve_yeni_giris_kaydi_birlikte_gider(self):
+        with tempfile.TemporaryDirectory() as klasor:
+            db = Path(klasor) / "machine_events.sqlite3"
+            eski = {"idempotency_key": "ESKI-1", "token": "t", "quantity_delta": 1, "counter": {"mode": "pulse"},
+                    "gpio": {"bcm": 27}}
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, "
+                    "payload TEXT NOT NULL, created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+                    "last_error TEXT NOT NULL DEFAULT '')"
+                )
+                conn.execute("INSERT INTO events (idempotency_key, payload, created_at) VALUES (?, ?, ?)",
+                             ("ESKI-1", json.dumps(eski), "2026-11-20T10:00:00+00:00"))
+            kuyruk = PersistentQueue(db)
+            with contextlib.redirect_stdout(io.StringIO()):
+                enqueue_measurement(_taban(), kuyruk, delta=1.0, input_code="a")
+            dur = threading.Event()
+            gonderilen = []
+
+            class Oturum:
+                def post(self, url, json, timeout):  # noqa: A002
+                    gonderilen.append(json)
+                    if len(gonderilen) == 2:
+                        dur.set()
+                    return types.SimpleNamespace(status_code=201, text="{}", headers={})
+
+            with mock.patch.object(alca_pi_agent.requests, "Session", Oturum), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                sender_loop(_taban(), kuyruk, dur)
+            self.assertEqual([g["idempotency_key"] for g in gonderilen][0], "ESKI-1")
+            self.assertNotIn("input", gonderilen[0])
+            self.assertIsNone(gonderilen[0]["measured_by_version"])
+            self.assertEqual(gonderilen[0]["gpio"], {"bcm": 27})
+            self.assertEqual(gonderilen[1]["input"], "a")
+            self.assertIsNone(kuyruk.peek())
+
+
+class TeshisCokPinTests(unittest.TestCase):
+    """diagnose_gpio.py: birden çok pin; önbellekteki girişler; tek pin eskisi gibi."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.klasor = Path(self._tmp.name)
+        self.env = self.klasor / "alca-pi-agent.env"
+        self.queue_db = self.klasor / "machine_events.sqlite3"
+        self.env.write_text(
+            f"ALCA_DEVICE_TOKEN={GIZLI_TOKEN}\nALCA_GPIO_BCM=27\nALCA_PULSE_REARM_SECONDS=0.3\n"
+            f"ALCA_QUEUE_DB={self.queue_db}\n",
+            encoding="utf-8",
+        )
+        self.dosya = diagnose_gpio.ayar_dosyasini_oku(self.env)
+
+    @staticmethod
+    def _args(**degerler):
+        temel = dict(pin=None, pull_up=None, edge=None, min_active=None, rearm=None, max_active=None,
+                     min_interval=None, cihaz_ayari=None)
+        temel.update(degerler)
+        return argparse.Namespace(**temel)
+
+    def _onbellek(self, *girisler):
+        write_config_cache(config_cache_path(self.queue_db), GIZLI_TOKEN, _govde(*girisler))
+
+    def _girisler(self, args=None):
+        args = args or self._args()
+        with contextlib.redirect_stdout(io.StringIO()):
+            return diagnose_gpio.cihaz_girisleri(diagnose_gpio.cihaz_ayari_yolu(args, self.dosya), self.dosya)
+
+    def test_onbellek_yoksa_tek_pin_eskisi_gibi(self):
+        args = self._args()
+        ayarlar = diagnose_gpio.izlenecek_pinler(args, self.dosya, self._girisler(args))
+        self.assertEqual(len(ayarlar), 1)
+        beklenen = diagnose_gpio.ayarlari_belirle(args, self.dosya)
+        self.assertEqual({k: ayarlar[0][k] for k in beklenen}, beklenen)
+        self.assertEqual(ayarlar[0]["pin"], 27)
+
+    def test_onbellekteki_butun_girisler_kendi_ayariyla(self):
+        self._onbellek(_giris("a", 17), _giris("b", 22, pulse_edge="falling", pulse_min_active_seconds=0.05),
+                       _giris("c", 23, "duration", duration_active_level="low"))
+        ayarlar = diagnose_gpio.izlenecek_pinler(self._args(), self.dosya, self._girisler())
+        self.assertEqual([(a["kod"], a["pin"], a["mod"]) for a in ayarlar],
+                         [("a", 17, "pulse"), ("b", 22, "pulse"), ("c", 23, "duration")])
+        self.assertEqual((ayarlar[0]["edge"], ayarlar[0]["rearm"]), ("rising", 0.3))  # ayar dosyasından
+        self.assertEqual((ayarlar[1]["edge"], ayarlar[1]["min_active"]), ("falling", 0.05))  # agent_params
+        self.assertEqual(ayarlar[2]["edge"], "falling")  # süre girişi: aktif seviye low
+        # Komut satırı hepsini ezer; --pin yalnız o pinleri, girişse girişin ayarıyla.
+        ayarlar = diagnose_gpio.izlenecek_pinler(self._args(pin=[22, 5], min_active=0.1), self.dosya, self._girisler())
+        self.assertEqual([(a["kod"], a["pin"], a["edge"], a["min_active"]) for a in ayarlar],
+                         [("b", 22, "falling", 0.1), (None, 5, "rising", 0.1)])
+
+    def test_ayar_dosyasi_yoksa_ya_da_baska_cihazinsa_onbellek_okunmaz(self):
+        self._onbellek(_giris("a", 17))
+        self.assertIsNone(diagnose_gpio.cihaz_ayari_yolu(self._args(), None))
+        baska = dict(self.dosya, ALCA_DEVICE_TOKEN="baska")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(diagnose_gpio.cihaz_girisleri(diagnose_gpio.cihaz_ayari_yolu(self._args(), baska), baska))
+
+    def test_is_sayisi_pinlere_dagitilir(self):
+        self.assertEqual(diagnose_gpio.is_sayilarini_dagit(None, 2), [None, None])
+        self.assertEqual(diagnose_gpio.is_sayilarini_dagit([0], 3), [0, 0, 0])
+        self.assertEqual(diagnose_gpio.is_sayilarini_dagit([20, 80], 2), [20, 80])
+        with self.assertRaises(SystemExit):
+            diagnose_gpio.is_sayilarini_dagit([20, 80], 3)
+        self.assertEqual(diagnose_gpio._pin_arg("17, 22"), [17, 22])
+        self.assertEqual(diagnose_gpio._is_sayisi_arg("21"), [21])
+        with self.assertRaises(argparse.ArgumentTypeError):
+            diagnose_gpio._pin_arg("40")
+
+    def test_uctan_uca_iki_pin(self):
+        self._onbellek(_giris("a", 17), _giris("c", 23, "duration"))
+        saat = [0.0]
+        bitis = 62.0
+        sinyaller = {17: _kopmali_sinyal, 23: lambda an: 5.0 <= an < 15.0 or 30.0 <= an < 40.0}
+
+        class SahtePin:
+            def __init__(self, pin, pull_up=False):
+                self.pin = pin
+
+            @property
+            def value(self):
+                return int(sinyaller[self.pin](saat[0]))
+
+        class SahteZaman:
+            @staticmethod
+            def monotonic():
+                return saat[0]
+
+            @staticmethod
+            def sleep(sure):
+                saat[0] = round(saat[0] + sure, 6)
+                if saat[0] > bitis:
+                    raise KeyboardInterrupt
+
+        argv = ["diagnose_gpio.py", "--ayar-dosyasi", str(self.env), "--is-sayisi", "21"]
+        cikti = io.StringIO()
+        with mock.patch.object(diagnose_gpio, "DigitalInputDevice", SahtePin), \
+                mock.patch.object(diagnose_gpio, "time", SahteZaman), \
+                mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(cikti):
+            self.assertEqual(diagnose_gpio.main(), 0)
+        metin = cikti.getvalue()
+        self.assertIn("Cihaz cok girisli", metin)
+        self.assertIn("[a GPIO17] GPIO17 izleniyor vurus girisi", metin)
+        self.assertIn("[c GPIO23] GPIO23 izleniyor sure girisi", metin)
+        self.assertEqual(metin.count("[a GPIO17]   -> AJAN SAYARDI"), 21)
+        self.assertEqual(metin.count("[c GPIO23]   -> AJAN KAYDEDERDI"), 2)
+        a_ozeti = metin[metin.index("=== [a GPIO17]"):metin.index("=== [c GPIO23]")]
+        self.assertIn("Ajan MEVCUT ayarla DOGRU sayiyor (21)", a_ozeti)
+        c_ozeti = metin[metin.index("=== [c GPIO23]"):]
+        self.assertIn("Ajan bu ayarla 2 calisma donemi kaydederdi, toplam 20.0 sn", c_ozeti)
+        self.assertNotIn("ONERILEN", c_ozeti)
+        self.assertNotIn(GIZLI_TOKEN, metin)
+
+
+class CokGirisBelgesiTests(unittest.TestCase):
+    def test_readme_bolumu_ve_alanlar(self):
+        metin = (BURASI / "README.md").read_text(encoding="utf-8")
+        self.assertTrue("\n## Çok girişli (çok portlu) cihaz\n" in metin, "README'de çok girişli cihaz bölümü yok")
+        bolum = metin.split("\n## Çok girişli (çok portlu) cihaz\n", 1)[1].split("\n## ", 1)[0]
+        for anahtar in AGENT_PARAMS:
+            with self.subTest(anahtar=anahtar):
+                self.assertIn(f"`{anahtar}`", bolum)
+        for gerekli in ("Girişler", "diagnose_gpio.py", "ALCA_CONFIG_REFRESH_SECONDS", "machine_events.sqlite3.config.json"):
+            with self.subTest(gerekli=gerekli):
+                self.assertIn(gerekli, bolum)
+        alanlar = metin.split("## Ajanın gönderdiği alanlar", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`input`", alanlar)
+
+    def test_ornek_env_yenileme_araligi(self):
+        self.assertEqual(_env_ornegi()["ALCA_CONFIG_REFRESH_SECONDS"], "300")
+        with _ortam():
+            self.assertEqual(load_config().config_refresh_seconds, 300.0)
 
 
 if __name__ == "__main__":

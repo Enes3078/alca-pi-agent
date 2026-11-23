@@ -10,13 +10,22 @@ Default wiring:
 Never feed 5V, 12V, 24V, or noisy industrial voltage directly into a Raspberry Pi GPIO pin.
 Use an optocoupler, relay interface, or level shifter when the machine signal is not clean 3.3V logic.
 Wiring checklist and measurement-based tuning: README.md.
+
+Çok girişli cihaz: girişler (pin, mod, süzgeç ayarı) CRM'de tanımlanır ve ajan
+onları sunucudan alır (``/api/production/pi/config/``); her giriş aynı süreçte
+kendi okuyucusuyla okunur ve kayıt ``input`` koduyla gider. CRM'de giriş yoksa
+(ya da sunucu bu adresi bilmiyorsa) ajan eskisi gibi tek pinle çalışır
+(ALCA_GPIO_BCM). README "Çok girişli (çok portlu) cihaz".
 """
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
+import queue
+import re
 import signal
 import socket
 import sqlite3
@@ -24,8 +33,9 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple
@@ -43,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.10.31"
+AGENT_VERSION = "2026.11.23"
 
 try:
     import requests
@@ -206,10 +216,17 @@ class Config:
     send_retry_base_seconds: float = 5.0
     send_retry_validation_seconds: float = 60.0
     send_retry_max_seconds: float = 300.0
+    # Giriş düzeni (çok girişli cihaz) CRM'den bu aralıkla yeniden sorulur.
+    # 0 ya da eksi: yalnız açılışta. En az CONFIG_REFRESH_MIN_SECONDS.
+    config_refresh_seconds: float = 300.0
 
     @property
     def endpoint(self) -> str:
         return f"{self.crm_url.rstrip('/')}/api/production/pi/events/"
+
+    @property
+    def config_endpoint(self) -> str:
+        return f"{self.crm_url.rstrip('/')}/api/production/pi/config/"
 
 
 def load_config() -> Config:
@@ -268,6 +285,7 @@ def load_config() -> Config:
         send_retry_base_seconds=float_env("ALCA_SEND_RETRY_BASE_SECONDS", "5"),
         send_retry_validation_seconds=float_env("ALCA_SEND_RETRY_VALIDATION_SECONDS", "60"),
         send_retry_max_seconds=float_env("ALCA_SEND_RETRY_MAX_SECONDS", "300"),
+        config_refresh_seconds=float_env("ALCA_CONFIG_REFRESH_SECONDS", "300"),
     )
 
 
@@ -502,21 +520,39 @@ class PersistentQueue:
                 (key, value),
             )
 
-    def next_daily_values(self, delta: float, *, reset: bool) -> tuple[int, float, str]:
+    def next_daily_values(self, delta: float, *, reset: bool, key_prefix: str = "") -> tuple[int, float, str]:
+        """Günün sıra numarası ve toplamı. ``key_prefix`` sayacın sahibidir.
+
+        Tek pinli (eski) düzen öneksiz anahtarları kullanır (``counter_day``,
+        ``daily_sequence``, ``daily_total``); sahadaki kuyruk dosyaları bunları
+        taşır. Çok girişli düzende her girişin kendi sayacı vardır
+        (``input:<kod>:``). Okuma ve yazma tek işlemdedir: girişler ayrı iş
+        parçacıklarında aynı dosyaya yazar.
+        """
         today = datetime.now().date().isoformat()
-        stored_day = self.get_state("counter_day", today)
-        if reset and stored_day != today:
-            sequence = 0
-            total = 0.0
-            stored_day = today
-        else:
-            sequence = int(float(self.get_state("daily_sequence", "0") or 0))
-            total = float(self.get_state("daily_total", "0") or 0)
-        sequence += 1
-        total += float(delta)
-        self.set_state("counter_day", stored_day)
-        self.set_state("daily_sequence", str(sequence))
-        self.set_state("daily_total", str(total))
+        day_key, sequence_key, total_key = (
+            f"{key_prefix}counter_day", f"{key_prefix}daily_sequence", f"{key_prefix}daily_total",
+        )
+        with self.lock, self._connect() as conn:
+            stored = dict(
+                conn.execute(
+                    "SELECT key, value FROM state WHERE key IN (?, ?, ?)", (day_key, sequence_key, total_key)
+                ).fetchall()
+            )
+            stored_day = str(stored.get(day_key, today))
+            if reset and stored_day != today:
+                sequence = 0
+                total = 0.0
+                stored_day = today
+            else:
+                sequence = int(float(stored.get(sequence_key, "0") or 0))
+                total = float(stored.get(total_key, "0") or 0)
+            sequence += 1
+            total += float(delta)
+            conn.executemany(
+                "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ((day_key, stored_day), (sequence_key, str(sequence)), (total_key, str(total))),
+            )
         return sequence, total, stored_day
 
     def put(self, payload: dict[str, Any]) -> None:
@@ -609,7 +645,28 @@ def retry_delay(config: Config, *, status_code: int | None, attempts: int, retry
     return min(config.send_retry_max_seconds, max(1.0, base * multiplier))
 
 
-def build_payload(config: Config, *, sequence: int, delta: float, total: float, measured_at: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_payload(
+    config: Config,
+    *,
+    sequence: int,
+    delta: float,
+    total: float,
+    measured_at: str,
+    extra: dict[str, Any] | None = None,
+    input_code: str | None = None,
+) -> dict[str, Any]:
+    """Ölçüm kaydı. ``input_code`` yalnız çok girişli düzende verilir.
+
+    Tek pinli düzende gövde ve anahtar biçimi eskisiyle AYNIDIR (``input`` yok).
+    Çok girişli düzende ``input`` alanı eklenir ve giriş kodu kayıt anahtarına
+    girer: aynı Pi'nin iki girişi aynı gün aynı sıra numarasına gelse de
+    anahtarlar ayrışır. Anahtar ölçüm anında kuyruğa yazılır, yeniden
+    gönderimde değişmez.
+    """
+    key_parts = [config.device_token[:8], socket.gethostname()]
+    if input_code:
+        key_parts.append(input_code)
+    key_parts += [datetime.now().date().isoformat(), str(sequence), uuid.uuid4().hex[:12]]
     payload: dict[str, Any] = {
         "token": config.device_token,
         "event_type": "quantity",
@@ -633,10 +690,12 @@ def build_payload(config: Config, *, sequence: int, delta: float, total: float, 
         "measured_by_version": AGENT_VERSION,
         "host": socket.gethostname(),
         "note": config.note,
-        "idempotency_key": f"{config.device_token[:8]}-{socket.gethostname()}-{datetime.now().date().isoformat()}-{sequence}-{uuid.uuid4().hex[:12]}",
+        "idempotency_key": "-".join(key_parts),
     }
     if extra:
         payload.update(extra)
+    if input_code:
+        payload["input"] = input_code
     if config.line_id:
         payload["line_id"] = int(config.line_id)
         payload["line"] = int(config.line_id)
@@ -687,8 +746,9 @@ def sender_loop(config: Config, events: PersistentQueue, stop: threading.Event) 
             if 200 <= response.status_code < 300:
                 events.mark_sent(item.row_id, payload, response.status_code, response.text)
                 total = (payload.get("counter") or {}).get("total")
+                giris = f" input={payload['input']}" if payload.get("input") else ""
                 print(
-                    f"sent {payload['idempotency_key']} total={total} attempts={payload['attempts']}",
+                    f"sent {payload['idempotency_key']}{giris} total={total} attempts={payload['attempts']}",
                     flush=True,
                 )
             else:
@@ -716,8 +776,12 @@ def enqueue_measurement(
     delta: float,
     extra: dict[str, Any] | None = None,
     clock_synced: bool | None = None,
+    input_code: str | None = None,
 ) -> None:
-    sequence, total, day = events.next_daily_values(delta, reset=config.daily_reset)
+    # Çok girişli düzende her girişin günlük sayacı ve sıra numarası ayrıdır.
+    sequence, total, day = events.next_daily_values(
+        delta, reset=config.daily_reset, key_prefix=f"input:{input_code}:" if input_code else "",
+    )
     payload = build_payload(
         config,
         sequence=sequence,
@@ -726,9 +790,28 @@ def enqueue_measurement(
         measured_at=datetime.now(timezone.utc).isoformat(),
         # clock_synced ÖLÇÜM anındaki durumdur: timestamp'e güvenilir mi?
         extra={"counter_day": day, "clock_synced": clock_synced, **(extra or {})},
+        input_code=input_code,
     )
     events.put(payload)
-    print(f"{config.measurement_mode} delta={delta:.4f} total={total:.4f} seq={sequence}", flush=True)
+    print(
+        f"{_etiket(input_code)}{config.measurement_mode} delta={delta:.4f} total={total:.4f} seq={sequence}",
+        flush=True,
+    )
+
+
+def _etiket(input_code: str | None) -> str:
+    """Günlük satırının öneki: çok girişli düzende ``[kod] ``, tek pinde boş."""
+    return f"[{input_code}] " if input_code else ""
+
+
+def _close_pin(pin: Any) -> None:
+    """GPIO aygıtını bırakır: giriş düzeni değişince aynı pin yeniden açılabilsin."""
+    close = getattr(pin, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 (gpiozero arka uca göre farklı hata verir)
+            pass
 
 
 class PulseCycleDetector:
@@ -918,52 +1001,59 @@ def run_pulse_mode(
     events: PersistentQueue,
     stop: threading.Event,
     clock: ClockSyncMonitor | None = None,
+    input_code: str | None = None,
 ) -> None:
+    etiket = _etiket(input_code)
     pin = DigitalInputDevice(config.gpio_bcm, pull_up=config.pull_up)
-    active_level = pulse_active_level(config.pulse_edge)
-    if config.pulse_edge == "both":
-        print(
-            "NOT: ALCA_PULSE_EDGE=both, 'rising' ile ayni calisir: her tam 0->1->0 cevrimi 1 adet "
-            "sayilir, her degisim ayri sayilmaz. Karisiklik olmasin diye 'rising' yazilabilir.",
-            flush=True,
-        )
-    detector = PulseCycleDetector(
-        active_level=active_level,
-        min_active_seconds=config.pulse_min_active_seconds,
-        rearm_seconds=config.pulse_rearm_seconds,
-        max_active_seconds=config.pulse_max_active_seconds,
-        min_interval_seconds=config.pulse_min_interval_seconds,
-    )
-    print(
-        "pulse cycle detector started "
-        f"edge={config.pulse_edge} initial_value={int(bool(pin.value))} "
-        f"poll={config.poll_interval_seconds}s min_active={config.pulse_min_active_seconds}s "
-        f"rearm={config.pulse_rearm_seconds}s max_active={config.pulse_max_active_seconds}s "
-        f"min_interval={config.pulse_min_interval_seconds}s",
-        flush=True,
-    )
-    while not stop.is_set():
-        result = detector.feed(bool(pin.value), time.monotonic())
-        if result and result.get("accepted"):
-            enqueue_measurement(
-                config,
-                events,
-                delta=1.0,
-                extra={
-                    "pulse": {
-                        "edge": config.pulse_edge,
-                        "active_seconds": round(result["active_seconds"], 4),
-                        "validated_cycle": True,
-                    }
-                },
-                clock_synced=clock.synced if clock else None,
-            )
-        elif result:
+    try:
+        active_level = pulse_active_level(config.pulse_edge)
+        if config.pulse_edge == "both":
             print(
-                f"pulse ignored reason={result['reason']} active={result['active_seconds']:.4f}s",
+                f"{etiket}NOT: ALCA_PULSE_EDGE=both, 'rising' ile ayni calisir: her tam 0->1->0 cevrimi 1 adet "
+                "sayilir, her degisim ayri sayilmaz. Karisiklik olmasin diye 'rising' yazilabilir.",
                 flush=True,
             )
-        stop.wait(config.poll_interval_seconds)
+        detector = PulseCycleDetector(
+            active_level=active_level,
+            min_active_seconds=config.pulse_min_active_seconds,
+            rearm_seconds=config.pulse_rearm_seconds,
+            max_active_seconds=config.pulse_max_active_seconds,
+            min_interval_seconds=config.pulse_min_interval_seconds,
+        )
+        print(
+            f"{etiket}pulse cycle detector started "
+            + (f"gpio={config.gpio_bcm} " if input_code else "")
+            + f"edge={config.pulse_edge} initial_value={int(bool(pin.value))} "
+            f"poll={config.poll_interval_seconds}s min_active={config.pulse_min_active_seconds}s "
+            f"rearm={config.pulse_rearm_seconds}s max_active={config.pulse_max_active_seconds}s "
+            f"min_interval={config.pulse_min_interval_seconds}s",
+            flush=True,
+        )
+        while not stop.is_set():
+            result = detector.feed(bool(pin.value), time.monotonic())
+            if result and result.get("accepted"):
+                enqueue_measurement(
+                    config,
+                    events,
+                    delta=1.0,
+                    extra={
+                        "pulse": {
+                            "edge": config.pulse_edge,
+                            "active_seconds": round(result["active_seconds"], 4),
+                            "validated_cycle": True,
+                        }
+                    },
+                    clock_synced=clock.synced if clock else None,
+                    input_code=input_code,
+                )
+            elif result:
+                print(
+                    f"{etiket}pulse ignored reason={result['reason']} active={result['active_seconds']:.4f}s",
+                    flush=True,
+                )
+            stop.wait(config.poll_interval_seconds)
+    finally:
+        _close_pin(pin)
 
 
 def run_duration_mode(
@@ -971,84 +1061,723 @@ def run_duration_mode(
     events: PersistentQueue,
     stop: threading.Event,
     clock: ClockSyncMonitor | None = None,
+    input_code: str | None = None,
 ) -> None:
-    pin = DigitalInputDevice(config.gpio_bcm, pull_up=config.pull_up)
-    active_level = config.duration_active_level == "high"
-    detector = DurationCycleDetector(
-        active_level=active_level,
-        start_stable_seconds=config.duration_start_stable_seconds,
-        stop_stable_seconds=config.duration_stop_stable_seconds,
-        dropout_grace_seconds=config.duration_dropout_grace_seconds,
-    )
-    started_at_utc: str | None = None
-    dropout_log_count = 0
-    dropout_log_seconds = 0.0
-    last_dropout_log_at = 0.0
+    """Süre girişi.
 
-    def flush_dropout_log(now: float, *, force: bool = False) -> None:
-        nonlocal dropout_log_count, dropout_log_seconds, last_dropout_log_at
-        if not dropout_log_count:
-            return
-        log_interval = max(1.0, config.duration_dropout_log_interval_seconds)
-        if not force and last_dropout_log_at and now - last_dropout_log_at < log_interval:
-            return
-        print(
-            "duration input noise filtered "
-            f"count={dropout_log_count} low_total={dropout_log_seconds:.3f}s",
-            flush=True,
+    Giriş düzeni değiştiği için durduruluyorsa (``stop.cut_active_duration``,
+    bkz. ReaderStop) o an süren çalışma o ana kadarki süresiyle kaydedilir;
+    yoksa CRM'deki bir ayar değişikliği sürmekte olan çalışmayı silerdi. Servis
+    durdurulurken davranış eskisi gibidir.
+    """
+    etiket = _etiket(input_code)
+    pin = DigitalInputDevice(config.gpio_bcm, pull_up=config.pull_up)
+    try:
+        active_level = config.duration_active_level == "high"
+        detector = DurationCycleDetector(
+            active_level=active_level,
+            start_stable_seconds=config.duration_start_stable_seconds,
+            stop_stable_seconds=config.duration_stop_stable_seconds,
+            dropout_grace_seconds=config.duration_dropout_grace_seconds,
         )
+        started_at_utc: str | None = None
         dropout_log_count = 0
         dropout_log_seconds = 0.0
-        last_dropout_log_at = now
+        last_dropout_log_at = 0.0
 
-    print(
-        "duration cycle detector started "
-        f"active_level={config.duration_active_level} initial_value={int(bool(pin.value))} "
-        f"start_stable={config.duration_start_stable_seconds}s "
-        f"stop_stable={config.duration_stop_stable_seconds}s "
-        f"dropout_grace={config.duration_dropout_grace_seconds}s",
-        flush=True,
-    )
-    while not stop.is_set():
-        now = time.monotonic()
-        result = detector.feed(bool(pin.value), now)
-        if result and result["event"] == "started":
-            started_at_utc = datetime.now(timezone.utc).isoformat()
-            print("duration started", flush=True)
-        elif result and result["event"] == "dropout_ignored":
-            dropout_log_count += 1
-            dropout_log_seconds += result["dropout_seconds"]
-            flush_dropout_log(now)
-        elif result and result["event"] == "stopped":
-            flush_dropout_log(now, force=True)
-            elapsed = result["elapsed_seconds"]
+        def flush_dropout_log(now: float, *, force: bool = False) -> None:
+            nonlocal dropout_log_count, dropout_log_seconds, last_dropout_log_at
+            if not dropout_log_count:
+                return
+            log_interval = max(1.0, config.duration_dropout_log_interval_seconds)
+            if not force and last_dropout_log_at and now - last_dropout_log_at < log_interval:
+                return
+            print(
+                f"{etiket}duration input noise filtered "
+                f"count={dropout_log_count} low_total={dropout_log_seconds:.3f}s",
+                flush=True,
+            )
+            dropout_log_count = 0
+            dropout_log_seconds = 0.0
+            last_dropout_log_at = now
+
+        def record(elapsed: float, ignored_count: int, ignored_seconds: float, *, cut: bool = False) -> None:
             ended_at = datetime.now(timezone.utc).isoformat()
             if elapsed < config.min_duration_seconds:
-                print(f"duration ignored elapsed={elapsed:.3f}s", flush=True)
-            else:
-                delta = elapsed if config.duration_unit == "seconds" else elapsed / 60.0
-                enqueue_measurement(
-                    config,
-                    events,
-                    delta=delta,
-                    extra={
-                        "duration": {
-                            "started_at": started_at_utc,
-                            "ended_at": ended_at,
-                            "seconds": round(elapsed, 2),
-                            "is_final_chunk": True,
-                            "validated_cycle": True,
-                            "ignored_dropout_count": result["ignored_dropout_count"],
-                            "ignored_dropout_seconds": round(result["ignored_dropout_seconds"], 3),
-                            "dropout_grace_seconds": config.duration_dropout_grace_seconds,
-                        }
-                    },
-                    clock_synced=clock.synced if clock else None,
+                print(f"{etiket}duration ignored elapsed={elapsed:.3f}s", flush=True)
+                return
+            delta = elapsed if config.duration_unit == "seconds" else elapsed / 60.0
+            duration = {
+                "started_at": started_at_utc,
+                "ended_at": ended_at,
+                "seconds": round(elapsed, 2),
+                "is_final_chunk": True,
+                "validated_cycle": True,
+                "ignored_dropout_count": ignored_count,
+                "ignored_dropout_seconds": round(ignored_seconds, 3),
+                "dropout_grace_seconds": config.duration_dropout_grace_seconds,
+            }
+            if cut:
+                # Çalışma bitmeden giriş düzeni değişti: süre o ana kadar ölçüldü.
+                duration["cut_by_reconfigure"] = True
+            enqueue_measurement(
+                config,
+                events,
+                delta=delta,
+                extra={"duration": duration},
+                clock_synced=clock.synced if clock else None,
+                input_code=input_code,
+            )
+            print(
+                f"{etiket}duration stopped total_elapsed={elapsed:.3f}s" + (" (giris duzeni degisti)" if cut else ""),
+                flush=True,
+            )
+
+        print(
+            f"{etiket}duration cycle detector started "
+            + (f"gpio={config.gpio_bcm} " if input_code else "")
+            + f"active_level={config.duration_active_level} initial_value={int(bool(pin.value))} "
+            f"start_stable={config.duration_start_stable_seconds}s "
+            f"stop_stable={config.duration_stop_stable_seconds}s "
+            f"dropout_grace={config.duration_dropout_grace_seconds}s",
+            flush=True,
+        )
+        while not stop.is_set():
+            now = time.monotonic()
+            result = detector.feed(bool(pin.value), now)
+            if result and result["event"] == "started":
+                started_at_utc = datetime.now(timezone.utc).isoformat()
+                print(f"{etiket}duration started", flush=True)
+            elif result and result["event"] == "dropout_ignored":
+                dropout_log_count += 1
+                dropout_log_seconds += result["dropout_seconds"]
+                flush_dropout_log(now)
+            elif result and result["event"] == "stopped":
+                flush_dropout_log(now, force=True)
+                record(result["elapsed_seconds"], result["ignored_dropout_count"], result["ignored_dropout_seconds"])
+                started_at_utc = None
+            stop.wait(config.poll_interval_seconds)
+        flush_dropout_log(time.monotonic(), force=True)
+        if getattr(stop, "cut_active_duration", False) and detector.active_started_at is not None:
+            # Sinyal o an kısa bir kopmadaysa çalışma kopmanın başında biter.
+            ended = (
+                detector.candidate_since
+                if detector.candidate_value != detector.active_level
+                else time.monotonic()
+            )
+            record(
+                max(0.0, ended - detector.active_started_at),
+                detector.ignored_dropout_count,
+                detector.ignored_dropout_seconds,
+                cut=True,
+            )
+    finally:
+        _close_pin(pin)
+
+
+# ---------------------------------------------------------------------------
+# Çok girişli (çok portlu) cihaz
+#
+# Girişler CRM'de tanımlanır (Cihaz & Veri > cihaz > Girişler) ve ajan onları
+# POST {crm}/api/production/pi/config/ {"token": ...} ile alır:
+#   {"device": {...}, "inputs": [{"code", "name", "gpio_bcm", "mode",
+#    "agent_params"}], "config_version": "<hex>"}
+# - inputs boş, sunucu bu adresi bilmiyor (404/405) ya da açılışta sunucuya
+#   ulaşılamıyor ve önbellek yok: ESKİ tek pinli düzen, ortam ayarlarıyla
+#   (ALCA_GPIO_BCM, ALCA_MEASUREMENT_MODE). Sahadaki Pi güncellemeden sonra
+#   sunucu değişmeden eskisi gibi sayar.
+# - inputs dolu: her giriş aynı süreçte kendi okuyucusuyla (iş parçacığı) ve
+#   kendi süzgeç durumuyla okunur; kayıt "input": <kod> taşır, günlük sayaç ve
+#   sıra numarası girişe aittir. Kuyruk tek ve ortaktır.
+# - Son geçerli cevap kuyruk dosyasının yanında saklanır (config_cache_path);
+#   açılışta önce o kullanılır (sayım ağı beklemez), sunucunun cevabı gelince
+#   sürüm farklıysa düzen değişir.
+# - Sürüm (config_version) değişince yalnız ayarı değişen girişlerin okuyucusu
+#   durdurulup (GPIO bırakılır) yeniden açılır; değişmeyen giriş kesintisiz
+#   sayar. Kuyruktaki kayıtlara dokunulmaz.
+# Bu katman tokenı hiçbir günlük satırına ve önbelleğe yazmaz (önbellekte
+# yalnız özeti, token_fingerprint; CRM'den gelen metinde geçse bile *** olur).
+# ---------------------------------------------------------------------------
+
+CONFIG_REFRESH_MIN_SECONDS = 30.0
+# 404/405: sunucu bu adresi bilmiyor (eski sunucu). Sunucunun config_version'ı
+# onaltılıktır; bu değer onunla karışmaz.
+ESKI_SUNUCU_SURUMU = "eski-sunucu"
+GIRIS_KODU = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+# agent_params anahtarları: aynı ayarın ortam değişkeni adından ALCA_ öneki
+# atılıp küçük harfe çevrilmiş hâli (1:1, ve Config alanının adı):
+# ALCA_PULSE_EDGE -> pulse_edge. Ortam adının kendisi de (ALCA_PULSE_EDGE)
+# kabul edilir. Verilmeyen anahtar ortam ayarından (env dosyası) gelir. Pin
+# ve mod girişin kendi alanlarıdır (gpio_bcm, mode). Listede olmayan anahtar
+# yok sayılır ve günlüğe yazılır; bilinen anahtarın bozuk değeri bütün
+# düzeni reddettirir (mevcut düzen sürer): yanlış süzgeçle saymaktansa.
+AGENT_PARAMS: dict[str, str] = {
+    "pull_up": "evet_hayir",
+    "poll_interval_seconds": "sure",
+    "pulse_edge": "secim",
+    "pulse_min_active_seconds": "sure",
+    "pulse_rearm_seconds": "sure",
+    "pulse_max_active_seconds": "sure",
+    "pulse_min_interval_seconds": "sure",
+    "duration_unit": "secim",
+    "min_duration_seconds": "sure",
+    "duration_active_level": "secim",
+    "duration_start_stable_seconds": "sure",
+    "duration_stop_stable_seconds": "sure",
+    "duration_dropout_grace_seconds": "sure",
+    "duration_dropout_log_interval_seconds": "sure",
+    "daily_reset": "evet_hayir",
+}
+AGENT_PARAM_SECENEKLERI: dict[str, tuple[str, ...]] = {
+    "pulse_edge": ("rising", "falling", "both"),
+    "duration_unit": ("seconds", "minutes"),
+    "duration_active_level": ("high", "low"),
+}
+_EVET = {"1", "true", "yes", "on", "evet"}
+_HAYIR = {"0", "false", "no", "off", "hayir"}
+
+# Özel görevli pinler: okunabilir ama sinyal girişi olarak önerilmez (README).
+RISKLI_PINLER = {
+    0: "kart kimligi (ID EEPROM)",
+    1: "kart kimligi (ID EEPROM)",
+    2: "I2C, kartta kalici pull-up direnci var",
+    3: "I2C, kartta kalici pull-up direnci var",
+    14: "seri konsol (UART)",
+    15: "seri konsol (UART)",
+}
+
+
+class ConfigError(ValueError):
+    """CRM'den gelen giriş düzeni kullanılamaz; mevcut düzen sürer."""
+
+
+def _param_alani(anahtar: Any) -> str:
+    ad = str(anahtar).strip().lower()
+    return ad[len("alca_"):] if ad.startswith("alca_") else ad
+
+
+def _param_degeri(alan: str, deger: Any, ad: str) -> Any:
+    tur = AGENT_PARAMS[alan]
+    if tur == "evet_hayir":
+        if isinstance(deger, bool):
+            return deger
+        if isinstance(deger, int) and deger in (0, 1):
+            return bool(deger)
+        if isinstance(deger, str) and deger.strip().lower() in _EVET | _HAYIR:
+            return deger.strip().lower() in _EVET
+        raise ConfigError(f"{ad} true/false olmali, gelen: {deger!r}")
+    if tur == "secim":
+        secenekler = AGENT_PARAM_SECENEKLERI[alan]
+        if isinstance(deger, str) and deger.strip().lower() in secenekler:
+            return deger.strip().lower()
+        raise ConfigError(f"{ad} su degerlerden biri olmali: {', '.join(secenekler)}; gelen: {deger!r}")
+    # sure: saniye, 0 ya da daha büyük sonlu sayı
+    if isinstance(deger, bool) or not isinstance(deger, (int, float, str)):
+        raise ConfigError(f"{ad} saniye (sayi) olmali, gelen: {deger!r}")
+    try:
+        sayi = float(deger)
+    except ValueError:
+        raise ConfigError(f"{ad} saniye (sayi) olmali, gelen: {deger!r}") from None
+    if not math.isfinite(sayi) or sayi < 0 or (alan == "poll_interval_seconds" and sayi <= 0):
+        raise ConfigError(f"{ad} gecersiz: {deger!r}")
+    return sayi
+
+
+def parse_agent_params(params: Any, *, etiket: str = "") -> tuple[dict[str, Any], list[str]]:
+    """Bir girişin ``agent_params``'ı: (Config alanı -> değer, uyarılar).
+
+    Bilinmeyen anahtar yok sayılır, uyarıya yazılır (değeri yazılmaz). Bilinen
+    anahtarın bozuk değeri ``ConfigError``. diagnose_gpio.py da bunu kullanır.
+    """
+    if params in (None, ""):
+        return {}, []
+    if not isinstance(params, Mapping):
+        raise ConfigError(f"{etiket}agent_params bir nesne olmali")
+    degerler: dict[str, Any] = {}
+    uyarilar: list[str] = []
+    for ham, deger in params.items():
+        alan = _param_alani(ham)
+        if alan == "bounce_seconds":
+            uyarilar.append(
+                f"{etiket}agent_params.{ham} Temmuz 2026'dan beri kullanilmiyor; yok sayildi "
+                "(suzgec pulse_* ayarlaridir)"
+            )
+            continue
+        if alan in {"gpio_bcm", "measurement_mode", "mode"}:
+            uyarilar.append(f"{etiket}agent_params.{ham} yok sayildi: pin ve mod girisin kendi alanidir")
+            continue
+        if alan not in AGENT_PARAMS:
+            uyarilar.append(f"{etiket}agent_params.{ham} bilinmeyen ayar; yok sayildi")
+            continue
+        if alan in degerler:
+            raise ConfigError(f"{etiket}agent_params.{alan} iki kez verildi")
+        degerler[alan] = _param_degeri(alan, deger, f"{etiket}agent_params.{ham}")
+    return degerler, uyarilar
+
+
+@dataclass(frozen=True)
+class ReaderSpec:
+    """Bir okuyucu: tek pinli düzende ``code`` None. ``config`` o girişin
+    ETKİN ayarıdır (pin, mod, süzgeç). İki spec eşitse okuyucu yeniden
+    başlatılmaz; ad karşılaştırmaya girmez (yalnız günlük)."""
+
+    code: str | None
+    config: Config
+    name: str = field(default="", compare=False)
+
+    @property
+    def key(self) -> str:
+        return self.code or ""
+
+
+class Plan(NamedTuple):
+    """Uygulanacak giriş düzeni."""
+
+    version: str | None  # None: sunucudan hiç cevap yok (ortam ayarı)
+    specs: list[ReaderSpec]
+    source: str  # "sunucu" | "onbellek" | "ortam"
+    device: dict[str, Any]
+
+    @property
+    def legacy(self) -> bool:
+        return len(self.specs) == 1 and self.specs[0].code is None
+
+
+def legacy_spec(base: Config) -> ReaderSpec:
+    return ReaderSpec(code=None, config=base)
+
+
+def _pin_sayisi(deger: Any) -> int | None:
+    if isinstance(deger, bool):
+        return None
+    if isinstance(deger, int):
+        return deger
+    if isinstance(deger, str) and deger.strip().isdigit():
+        return int(deger.strip())
+    return None
+
+
+def reader_specs(base: Config, body: Mapping[str, Any]) -> tuple[list[ReaderSpec], list[str]]:
+    """Sunucu cevabından okuyucular ve uyarılar. Giriş yoksa tek pinli düzen.
+
+    Herhangi bir giriş kullanılamazsa (kod, pin, mod, ayar bozuk; aynı pin ya
+    da kod iki kez) bütün düzen ``ConfigError`` ile reddedilir: yarım düzen
+    bir girişi sessizce kaybederdi, aynı pini iki giriş okusa iki kez sayılırdı.
+    """
+    inputs = body.get("inputs")
+    if inputs in (None, []):
+        return [legacy_spec(base)], []
+    if not isinstance(inputs, list):
+        raise ConfigError("inputs bir liste olmali")
+    specs: list[ReaderSpec] = []
+    uyarilar: list[str] = []
+    pinler: dict[int, str] = {}
+    for sira, item in enumerate(inputs, 1):
+        if not isinstance(item, Mapping):
+            raise ConfigError(f"{sira}. giris bir nesne olmali")
+        kod = str(item.get("code") or "").strip()
+        if not GIRIS_KODU.match(kod):
+            raise ConfigError(f"{sira}. girisin kodu gecersiz: {kod!r} (harf, rakam, _ ya da -; en cok 32)")
+        etiket = f"giris {kod}: "
+        pin = _pin_sayisi(item.get("gpio_bcm"))
+        if pin is None or pin not in GPIO_TO_PHYSICAL_PIN:
+            raise ConfigError(f"{etiket}gpio_bcm gecerli bir BCM pini degil (0-27): {item.get('gpio_bcm')!r}")
+        mod = str(item.get("mode") or "").strip().lower()
+        if mod not in {"pulse", "duration"}:
+            raise ConfigError(f"{etiket}mode pulse ya da duration olmali: {item.get('mode')!r}")
+        if any(spec.code == kod for spec in specs):
+            raise ConfigError(f"giris kodu {kod} iki kez tanimli")
+        if pin in pinler:
+            raise ConfigError(
+                f"GPIO{pin} iki giriste ({pinler[pin]}, {kod}): ayni pini iki giris okursa ayni sinyal iki kez sayilir"
+            )
+        pinler[pin] = kod
+        degerler, param_uyarilari = parse_agent_params(item.get("agent_params"), etiket=etiket)
+        uyarilar += param_uyarilari
+        if pin in RISKLI_PINLER:
+            uyarilar.append(f"{etiket}GPIO{pin} {RISKLI_PINLER[pin]}; sinyal icin onerilmez (README)")
+        specs.append(
+            ReaderSpec(
+                code=kod,
+                config=replace(base, gpio_bcm=pin, measurement_mode=mod, **degerler),
+                name=str(item.get("name") or ""),
+            )
+        )
+    return specs, uyarilar
+
+
+def config_version_of(body: Mapping[str, Any]) -> str:
+    """Sunucunun config_version'ı; yoksa girişlerin içeriğinden türetilir."""
+    surum = str(body.get("config_version") or "").strip()
+    if surum:
+        return surum
+    icerik = json.dumps(body.get("inputs") or [], sort_keys=True, ensure_ascii=False, default=str)
+    return "icerik-" + hashlib.sha256(icerik.encode("utf-8")).hexdigest()[:16]
+
+
+def token_fingerprint(token: str) -> str:
+    """Önbelleğin hangi cihaza ait olduğu. Token geri çıkarılamaz."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def config_cache_path(queue_db: Path) -> Path:
+    """Son geçerli giriş düzeni: kuyruk dosyasının yanında (kilit gibi)."""
+    return queue_db.with_name(queue_db.name + ".config.json")
+
+
+def read_config_cache(path: Path, token: str | None) -> dict[str, Any] | None:
+    """Önbellekteki son geçerli cevap; yoksa, bozuksa ya da başka cihazın
+    tokenına aitse None. ``token`` None ise sahiplik denetlenmez."""
+    try:
+        kayit = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        print(f"UYARI: giris duzeni onbellegi okunamadi ({path}): {exc.__class__.__name__}; kullanilmiyor", flush=True)
+        return None
+    if not isinstance(kayit, dict) or not isinstance(kayit.get("response"), dict):
+        print(f"UYARI: giris duzeni onbellegi bozuk ({path}); kullanilmiyor", flush=True)
+        return None
+    if token is not None and kayit.get("token_fingerprint") != token_fingerprint(token):
+        print(f"NOT: giris duzeni onbellegi baska bir cihaz tokenina ait ({path}); kullanilmiyor", flush=True)
+        return None
+    return kayit["response"]
+
+
+def write_config_cache(path: Path, token: str, response: Mapping[str, Any]) -> None:
+    kayit = {
+        "token_fingerprint": token_fingerprint(token),
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "agent_version": AGENT_VERSION,
+        "response": dict(response),
+    }
+    path = Path(path)
+    gecici = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        gecici.write_text(json.dumps(kayit, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(gecici, path)
+    except OSError as exc:
+        print(f"UYARI: giris duzeni onbellege yazilamadi ({path}): {exc}", file=sys.stderr, flush=True)
+
+
+class FetchResult(NamedTuple):
+    kind: str  # "config" | "legacy_server" | "error"
+    body: dict[str, Any] | None
+    detail: str
+
+
+def _gizle(metin: str, token: str) -> str:
+    return metin.replace(token, "***") if token else metin
+
+
+def fetch_device_config(config: Config, session: Any) -> FetchResult:
+    """CRM'den giriş düzenini ister. Hiçbir hata dışarı taşmaz; token yazılmaz."""
+    try:
+        response = session.post(config.config_endpoint, json={"token": config.device_token}, timeout=config.timeout)
+    except Exception as exc:  # noqa: BLE001 (requests.RequestException ve beklenmeyen her şey)
+        return FetchResult("error", None, _gizle(f"baglanti hatasi: {exc.__class__.__name__}: {exc}", config.device_token))
+    status_code = getattr(response, "status_code", None)
+    if status_code in (404, 405):
+        return FetchResult("legacy_server", None, f"HTTP {status_code}")
+    if status_code == 403:
+        return FetchResult(
+            "error", None,
+            "HTTP 403: CRM bu cihaz tokenini tanimiyor (ALCA_DEVICE_TOKEN ve CRM'de cihazin aktif oldugunu kontrol edin)",
+        )
+    text = str(getattr(response, "text", "") or "")
+    if not isinstance(status_code, int) or not 200 <= status_code < 300:
+        return FetchResult("error", None, _gizle(f"HTTP {status_code}: {text[:200]}", config.device_token))
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return FetchResult("error", None, "cevap JSON degil")
+    if not isinstance(body, dict):
+        return FetchResult("error", None, "cevap bir nesne degil")
+    return FetchResult("config", body, "")
+
+
+def config_fetch_loop(config: Config, session: Any, results: "queue.Queue[FetchResult]", stop: threading.Event) -> None:
+    """Giriş düzenini arka planda sorar: hemen, sonra her ``config_refresh_seconds``.
+
+    Ağ hiçbir zaman okuyucuları ya da ana döngüyü bekletmez (DNS takılsa bile).
+    """
+    aralik = config.config_refresh_seconds
+    while not stop.is_set():
+        results.put(fetch_device_config(config, session))
+        if aralik <= 0:
+            return
+        stop.wait(max(CONFIG_REFRESH_MIN_SECONDS, aralik))
+
+
+class DeviceConfigSource:
+    """Giriş düzeninin kaynağı: sunucu cevabı, önbellek ya da ortam ayarı.
+
+    Yalnız ana iş parçacığından kullanılır. Sürüm değişmedikçe yeni düzen
+    üretmez (uyarılar her sürümde bir kez yazılır).
+    """
+
+    def __init__(self, base: Config, *, cache_path: Path):
+        self.base = base
+        self.cache_path = Path(cache_path)
+        self.version: str | None = None
+        self._cache_version: str | None = None
+        self._reddedilen: str | None = None
+        self._son_hata: str | None = None
+
+    def legacy_plan(self, source: str = "ortam", version: str | None = None) -> Plan:
+        return Plan(version, [legacy_spec(self.base)], source, {})
+
+    def _yaz(self, metin: str, *, hata: bool = False) -> None:
+        # CRM'deki bir değer yanlışlıkla token olsa bile günlüğe token yazılmaz.
+        print(_gizle(metin, self.base.device_token), file=sys.stderr if hata else sys.stdout, flush=True)
+
+    def plan_from(self, body: Mapping[str, Any], *, version: str, source: str) -> Plan:
+        specs, uyarilar = reader_specs(self.base, body)
+        for uyari in uyarilar:
+            self._yaz(f"UYARI: {uyari}")
+        device = body.get("device")
+        return Plan(version, specs, source, dict(device) if isinstance(device, Mapping) else {})
+
+    def cached_plan(self) -> Plan | None:
+        body = read_config_cache(self.cache_path, self.base.device_token)
+        if body is None:
+            return None
+        version = config_version_of(body)
+        try:
+            plan = self.plan_from(body, version=version, source="onbellek")
+        except ConfigError as exc:
+            self._yaz(f"UYARI: onbellekteki giris duzeni kullanilamadi: {exc}")
+            return None
+        self._cache_version = version
+        return plan
+
+    def boot_plan(self, results: "queue.Queue[FetchResult]", *, wait_seconds: float) -> Plan:
+        """Açılış düzeni. Önbellek varsa HEMEN o (sayım ağı beklemez; sunucunun
+        cevabı gelince sürüm farklıysa düzen değişir). Yoksa sunucunun ilk
+        cevabı en çok ``wait_seconds`` beklenir; gelmezse tek pinli düzen."""
+        plan = self.cached_plan()
+        if plan is not None:
+            self.version = plan.version
+            return plan
+        try:
+            result = results.get(timeout=max(0.0, wait_seconds))
+        except queue.Empty:
+            print(
+                f"UYARI: CRM'den giris duzeni {wait_seconds:.0f} sn icinde alinamadi ve onbellek yok; "
+                "tek pinli duzenle (ALCA_GPIO_BCM) baslaniyor. Cevap gelince gecilir.",
+                flush=True,
+            )
+            return self.legacy_plan()
+        plan = self.handle(result)
+        return plan if plan is not None else self.legacy_plan()
+
+    def handle(self, result: FetchResult) -> Plan | None:
+        """Bir sunucu cevabı: düzen değiştiyse yeni Plan, değişmediyse ya da
+        cevap kullanılamazsa None (mevcut düzen sürer)."""
+        if result.kind == "error":
+            if result.detail != self._son_hata:
+                self._yaz(f"UYARI: CRM'den giris duzeni alinamadi: {result.detail}. Mevcut duzen suruyor.")
+                self._son_hata = result.detail
+            return None
+        if self._son_hata is not None:
+            self._yaz("CRM'den giris duzeni yeniden alinabiliyor.")
+            self._son_hata = None
+        if result.kind == "legacy_server":
+            body: dict[str, Any] = {"config_version": ESKI_SUNUCU_SURUMU, "inputs": []}
+        else:
+            body = dict(result.body or {})
+        version = config_version_of(body)
+        if version == self.version:
+            return None
+        try:
+            plan = self.plan_from(body, version=version, source="sunucu")
+        except ConfigError as exc:
+            if version != self._reddedilen:
+                self._yaz(
+                    f"HATA: CRM'deki giris duzeni kullanilamadi (surum {version[:16]}): {exc}. "
+                    "Mevcut duzen suruyor; CRM'de Cihaz & Veri > cihaz > Girisler duzeltilmeli.",
+                    hata=True,
                 )
-                print(f"duration stopped total_elapsed={elapsed:.3f}s", flush=True)
-            started_at_utc = None
-        stop.wait(config.poll_interval_seconds)
-    flush_dropout_log(time.monotonic(), force=True)
+                self._reddedilen = version
+            return None
+        self.version = version
+        if version != self._cache_version:
+            write_config_cache(self.cache_path, self.base.device_token, body)
+            self._cache_version = version
+        return plan
+
+
+def describe_plan(plan: Plan) -> str:
+    kaynak = {"sunucu": "CRM", "onbellek": "onbellek (son CRM cevabi)", "ortam": "ayar dosyasi"}.get(plan.source, plan.source)
+    if plan.legacy:
+        config = plan.specs[0].config
+        neden = "CRM'de giris tanimli degil" if plan.version else "CRM cevabi yok"
+        if plan.version == ESKI_SUNUCU_SURUMU:
+            neden = "CRM surumu giris duzenini bilmiyor"
+        return (
+            f"giris duzeni: TEK PIN ({neden}; kaynak: {kaynak}) mode={config.measurement_mode} "
+            f"BCM GPIO{config.gpio_bcm} signal, physical pin 9 GND/Terra. pull_up={str(config.pull_up).lower()}"
+        )
+    girisler = "; ".join(
+        f"{spec.code}=GPIO{spec.config.gpio_bcm} (fiziksel {GPIO_TO_PHYSICAL_PIN.get(spec.config.gpio_bcm)}) "
+        f"{spec.config.measurement_mode}" + (f" '{spec.name}'" if spec.name else "")
+        for spec in plan.specs
+    )
+    return (
+        f"giris duzeni: COK GIRISLI, {len(plan.specs)} giris (surum {str(plan.version)[:16]}; kaynak: {kaynak}): "
+        f"{girisler}. ALCA_GPIO_BCM ve ALCA_MEASUREMENT_MODE bu duzende kullanilmaz."
+    )
+
+
+class ReaderStop(threading.Event):
+    """Bir okuyucunun durdurma işareti. ``cut_active_duration``: giriş düzeni
+    değiştiği için duruyor; süre girişi o an süren çalışmayı kaydeder."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cut_active_duration = False
+
+
+def run_reader(spec: ReaderSpec, events: PersistentQueue, stop: ReaderStop, clock: ClockSyncMonitor | None) -> None:
+    calistir = run_duration_mode if spec.config.measurement_mode == "duration" else run_pulse_mode
+    calistir(spec.config, events, stop, clock, input_code=spec.code)
+
+
+@dataclass
+class _Okuyucu:
+    spec: ReaderSpec
+    stop: ReaderStop
+    thread: threading.Thread | None = None
+    failures: int = 0
+    restart_at: float | None = None
+
+
+class ReaderSupervisor:
+    """Okuyucu iş parçacıkları: her giriş için bir tane, aynı süreçte.
+
+    ``apply``: yalnız ayarı değişen ya da kalkan okuyucular durdurulur ve
+    BİTMELERİ beklenir (GPIO bırakılır), ancak sonra yenileri açılır: aynı pin
+    yeni düzende de kullanılabilir, iki okuyucu aynı pini birlikte okumaz.
+    ``check``: beklenmedik biçimde duran (ör. pin açılamadı) okuyucu, öbür
+    girişler saymayı sürdürürken artan aralıkla yeniden başlatılır.
+    """
+
+    def __init__(
+        self,
+        events: PersistentQueue,
+        clock: ClockSyncMonitor | None = None,
+        *,
+        runner=run_reader,
+        monotonic=time.monotonic,
+        join_timeout: float = 5.0,
+    ):
+        self.events = events
+        self.clock = clock
+        self.runner = runner
+        self._monotonic = monotonic
+        self.join_timeout = join_timeout
+        self.readers: dict[str, _Okuyucu] = {}
+
+    def specs(self) -> list[ReaderSpec]:
+        return [okuyucu.spec for okuyucu in self.readers.values()]
+
+    def apply(self, specs: list[ReaderSpec]) -> None:
+        istenen = {spec.key: spec for spec in specs}
+        durdurulacak = [o for anahtar, o in self.readers.items() if istenen.get(anahtar) != o.spec]
+        self._durdur(durdurulacak, cut=True)
+        for okuyucu in durdurulacak:
+            del self.readers[okuyucu.spec.key]
+        for anahtar, spec in istenen.items():
+            if anahtar not in self.readers:
+                self.readers[anahtar] = self._baslat(spec)
+
+    def stop_all(self) -> None:
+        self._durdur(list(self.readers.values()), cut=False)
+        self.readers.clear()
+
+    def check(self) -> None:
+        simdi = self._monotonic()
+        for anahtar, okuyucu in list(self.readers.items()):
+            if okuyucu.stop.is_set() or (okuyucu.thread is not None and okuyucu.thread.is_alive()):
+                continue
+            if okuyucu.restart_at is None:
+                bekle = min(60.0, 5.0 * 2 ** min(okuyucu.failures, 4))
+                okuyucu.restart_at = simdi + bekle
+                print(
+                    f"UYARI: {_etiket(okuyucu.spec.code)}GPIO{okuyucu.spec.config.gpio_bcm} okuyucusu durdu; "
+                    f"{bekle:.0f} sn sonra yeniden baslatilacak",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif simdi >= okuyucu.restart_at:
+                self.readers[anahtar] = self._baslat(okuyucu.spec, failures=okuyucu.failures + 1)
+
+    def _baslat(self, spec: ReaderSpec, *, failures: int = 0) -> _Okuyucu:
+        okuyucu = _Okuyucu(spec=spec, stop=ReaderStop(), failures=failures)
+        okuyucu.thread = threading.Thread(
+            target=self._calistir, args=(okuyucu,), daemon=True, name=f"reader-{spec.key or 'gpio'}",
+        )
+        okuyucu.thread.start()
+        return okuyucu
+
+    def _calistir(self, okuyucu: _Okuyucu) -> None:
+        try:
+            self.runner(okuyucu.spec, self.events, okuyucu.stop, self.clock)
+        except Exception:  # noqa: BLE001 (okuyucu düşse de öbür girişler sayar; check yeniden başlatır)
+            print(
+                f"HATA: {_etiket(okuyucu.spec.code)}GPIO{okuyucu.spec.config.gpio_bcm} okuyucusu hatayla durdu:\n"
+                + traceback.format_exc(),
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _durdur(self, okuyucular: list[_Okuyucu], *, cut: bool) -> None:
+        for okuyucu in okuyucular:
+            okuyucu.stop.cut_active_duration = cut
+            okuyucu.stop.set()
+        for okuyucu in okuyucular:
+            if okuyucu.thread is None:
+                continue
+            okuyucu.thread.join(timeout=self.join_timeout)
+            if okuyucu.thread.is_alive():
+                print(
+                    f"UYARI: {_etiket(okuyucu.spec.code)}GPIO{okuyucu.spec.config.gpio_bcm} okuyucusu "
+                    f"{self.join_timeout:.0f} sn icinde durmadi",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+
+def run_supervisor(
+    config: Config,
+    source: DeviceConfigSource,
+    supervisor: ReaderSupervisor,
+    results: "queue.Queue[FetchResult]",
+    stop: threading.Event,
+    *,
+    tick: float = 1.0,
+) -> None:
+    """Ana döngü: açılış düzenini uygular, CRM'den gelen her cevabı işler,
+    duran okuyucuyu yeniden başlatır. Dönüşte bütün okuyucular durmuştur."""
+    plan = source.boot_plan(results, wait_seconds=config.timeout)
+    print(describe_plan(plan), flush=True)
+    supervisor.apply(plan.specs)
+    try:
+        while not stop.is_set():
+            try:
+                result = results.get(timeout=tick)
+            except queue.Empty:
+                result = None
+            if result is not None and not stop.is_set():
+                yeni = source.handle(result)
+                if yeni is not None:
+                    print(describe_plan(yeni), flush=True)
+                    supervisor.apply(yeni.specs)
+            supervisor.check()
+    finally:
+        supervisor.stop_all()
 
 
 def bounce_notu() -> str | None:
@@ -1082,17 +1811,28 @@ def main() -> int:
     sender.start()
 
     print(
-        f"AL-CA ERP Pi agent {AGENT_VERSION} started. mode={config.measurement_mode} BCM GPIO{config.gpio_bcm} signal, "
-        f"physical pin 9 GND/Terra. pull_up={str(config.pull_up).lower()} Endpoint={config.endpoint}",
+        f"AL-CA ERP Pi agent {AGENT_VERSION} started. Endpoint={config.endpoint} "
+        f"(giris duzeni: {config.config_endpoint})",
         flush=True,
     )
     notu = bounce_notu()
     if notu:
         print(notu, flush=True)
-    if config.measurement_mode == "duration":
-        run_duration_mode(config, events, stop, clock)
-    else:
-        run_pulse_mode(config, events, stop, clock)
+
+    # Giriş düzeni arka planda sorulur; okuyucular (her giriş ya da tek pin
+    # için bir iş parçacığı) ana döngüden yönetilir. Kuyruk ve gönderici
+    # ortaktır, düzen değişince dokunulmaz.
+    results: queue.Queue[FetchResult] = queue.Queue()
+    threading.Thread(
+        target=config_fetch_loop, args=(config, requests.Session(), results, stop), daemon=True, name="device-config",
+    ).start()
+    run_supervisor(
+        config,
+        DeviceConfigSource(config, cache_path=config_cache_path(config.queue_db)),
+        ReaderSupervisor(events, clock),
+        results,
+        stop,
+    )
 
     sender.join(timeout=3)
     return 0

@@ -152,6 +152,8 @@ write_env_file() {
     device_token="$(ask_default "CRM cihaz tokeni" "")"
   done
 
+  echo "Not: cihazin girisleri CRM'de tanimliysa (Cihaz & Veri > cihaz > Girisler) pinler ve olcum"
+  echo "     tipleri oradan gelir; asagidaki pin ve olcum tipi yalniz giris tanimli degilse kullanilir."
   gpio_bcm="$(ask_number "GPIO BCM pin numarasi (fiziksel pin 13 icin 27, fiziksel pin 11 icin 17)" "$(current_env_value ALCA_GPIO_BCM || true)" 27 integer)"
   echo "Pull-up: false = kontak 3,3V ile pin arasinda (bosta pin 0);"
   echo "         true  = kontak pin ile GND arasinda (bosta pin 1). README: Kablolama kontrol listesi."
@@ -242,7 +244,8 @@ write_env_file() {
 
   # Sihirbazin sormadigi ayarlar: mevcut deger korunur, yoksa ondeger yazilir.
   # BOS YAZILMAZ — eski ajan surumleri bos degeri float("") ile okuyup coker.
-  local dropout_grace dropout_log retry_base retry_validation retry_max queue_db
+  local dropout_grace dropout_log retry_base retry_validation retry_max queue_db config_refresh
+  config_refresh="$(current_env_value ALCA_CONFIG_REFRESH_SECONDS || true)"; config_refresh="${config_refresh:-300}"
   dropout_grace="$(current_env_value ALCA_DURATION_DROPOUT_GRACE_SECONDS || true)"; dropout_grace="${dropout_grace:-1.50}"
   dropout_log="$(current_env_value ALCA_DURATION_DROPOUT_LOG_INTERVAL_SECONDS || true)"; dropout_log="${dropout_log:-30}"
   retry_base="$(current_env_value ALCA_SEND_RETRY_BASE_SECONDS || true)"; retry_base="${retry_base:-5}"
@@ -284,6 +287,8 @@ ALCA_QUEUE_DB=$queue_db
 ALCA_SEND_RETRY_BASE_SECONDS=$retry_base
 ALCA_SEND_RETRY_VALIDATION_SECONDS=$retry_validation
 ALCA_SEND_RETRY_MAX_SECONDS=$retry_max
+# Cok girisli cihaz: girisler CRM'de; ajan duzeni bu aralikla (sn) sorar.
+ALCA_CONFIG_REFRESH_SECONDS=$config_refresh
 EOF
   sudo chmod 600 "$ENV_FILE"
   exec 9<&-

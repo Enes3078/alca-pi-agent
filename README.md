@@ -19,6 +19,11 @@ Bu ajan, makineden Raspberry Pi'a gelen 3.3V sinyali okuyup AL-CA ERP üretim AP
 
 Her iki modda da günlük sayaç gece yeni güne geçince sıfırlanır, fakat olay geçmişi yerel SQLite logunda saklanır. İnternet veya CRM kesilirse veriler kuyruğa alınır ve tekrar gönderilir.
 
+Bir Pi bir makinede birden fazla portu (pini) da okuyabilir; her port kendi modunda
+sayılır, CRM onları formülle birleştirir. Portlar Pi'de değil CRM'de tanımlanır:
+"Çok girişli (çok portlu) cihaz". CRM'de port tanımlı değilse ajan yukarıdaki gibi tek
+pinle çalışır.
+
 ## Fiziksel Bağlantı
 
 Bağlamadan önce aşağıdaki **Kablolama kontrol listesi**ni okuyun. Varsayılan bağlantı:
@@ -92,6 +97,7 @@ baştan sona kontrol edilir. Sahte vuruşların çoğu yazılımdan değil kablo
 2. Cihaz tokenını kopyala.
 3. Tablet ekranında seçili olan iş emri CRM tarafından istasyonun aktif RPi hedefi olarak kaydedilir. Aynı istasyonda çok sayıda açık iş emri olsa bile Pi sayımı tablette seçili işe yazılır.
 4. `ALCA_LINE_ID` yalnız cihazın kalıcı olarak tek bir iş emri satırına sabitlenmesi gereken özel kurulumlarda kullanılır. Normal tablet kullanımında boş bırakılır.
+5. Pi makinenin birden fazla portunu okuyacaksa portlar cihazın **Girişler** bölümünde tanımlanır ("Çok girişli (çok portlu) cihaz"). Tek portlu cihazda Girişler boş kalır.
 
 Önerilen cihaz eşlemeleri:
 
@@ -359,6 +365,160 @@ kopmalar daha uzunsa `2.00` denenebilir. Ajanın yok saydığı kopmalar
 `journalctl` içinde 30 saniyede bir `duration input noise filtered` özeti
 olarak görünür; her elektriksel kopma için ayrı log satırı üretilmez.
 
+## Çok girişli (çok portlu) cihaz
+
+Bir makinenin birden fazla sinyali tek Pi ile okunur: örneğin `a` parça sayım çıkışı,
+`b` ikinci istasyonun sayım çıkışı, `c` makinenin çalışma süresi. Pi'de **tek ajan, tek
+cihaz tokenı** vardır; her port (giriş) ayrı bir BCM pinine bağlanır, kendi modunda
+(`pulse` / `duration`) ve kendi süzgeciyle okunur. Pi her girişin ham değerini ayrı
+gönderir; birleştirme CRM'deki formülle yapılır.
+
+### Kablolama
+
+- Her giriş **ayrı bir BCM pinine** bağlanır. İki giriş aynı pini paylaşamaz (ajan böyle
+  bir düzeni reddeder: aynı sinyal iki kez sayılırdı).
+- GND ortaktır: bütün sinyallerin GND/Terra hattı Pi'nin GND pinlerinden birine gider
+  (fiziksel 6, 9, 14, 20, 25, 30, 34, 39 hepsi aynı GND'dir). Optokuplör kartında her
+  kanalın çıkış tarafı Pi'nin GND'sine bağlanır; makine tarafı yalıtılı kalır.
+- Her giriş için "Kablolama kontrol listesi" ayrı ayrı geçerlidir (gerilim, pull-up/
+  pull-down direnci, blendaj). Çok kanallı optokuplör kartı kullanılabilir.
+- 24 V sinyal hiçbir pine doğrudan bağlanmaz; kural tek pindeki gibidir.
+
+| | BCM (fiziksel pin) |
+| --- | --- |
+| Önerilen | 17 (11), 27 (13), 22 (15), 23 (16), 24 (18), 25 (22), 5 (29), 6 (31), 12 (32), 13 (33), 19 (35), 16 (36), 26 (37), 20 (38), 21 (40) |
+| Kaçının | 2, 3 (3, 5: I2C, kartta kalıcı pull-up direnci var, boşta 1 okunur); 14, 15 (8, 10: seri konsol); 0, 1 (27, 28: kart kimliği); 7-11 (SPI açıksa); 4 (7: 1-Wire açıksa) |
+
+Ajan "kaçının" satırındaki 0, 1, 2, 3, 14, 15 pinlerini kabul eder ama günlüğe uyarı yazar.
+
+```text
+Makine sinyal a (3.3V ya da optokuplör çıkışı) -> fiziksel pin 11 (GPIO17)
+Makine sinyal b                                 -> fiziksel pin 15 (GPIO22)
+Makine sinyal c (çalışma süresi)                -> fiziksel pin 16 (GPIO23)
+Ortak GND / Terra                               -> fiziksel pin 9 (GND)
+```
+
+### Girişler yazılımda tanımlanır
+
+`İmalat Yönetimi > Cihaz & Veri` ekranında cihaz açılır, **Girişler** bölümüne her port
+için bir satır eklenir: kod (`a`, `b`, `c`; formül bu kodları kullanır), ad, BCM pini,
+mod (`pulse` / `duration`) ve gerekirse ayarlar (`agent_params`, aşağıda). Pi'deki
+`/etc/alca-pi-agent.env`'e dokunulmaz: CRM adresi ve token yeter.
+
+Formül CRM'de, girişlerin kodlarıyla yazılır; örnek fikirler:
+
+| Formül | Ne zaman |
+| --- | --- |
+| `a + b` | iki ayrı çıkışın işi aynı sayaca toplanır |
+| `a × 4` | bir vuruş 4 parça demek (kalıpta 4 göz) |
+| `a × b` | bir girişin sayısı öbürüyle çarpılır (ör. vuruş × kat sayısı) |
+| `a × en / 1000` | vuruş, ürünün eniyle (mm) metreye ya da m²'ye çevrilir |
+
+Formül değişince Pi'de hiçbir şey değişmez; Pi yalnız girişlerin ham değerini gönderir.
+
+### Ajan ne yapar
+
+Ajan giriş düzenini `POST /api/production/pi/config/` ile CRM'den alır (gövdede yalnız
+token; token hiçbir günlük satırına yazılmaz). Son geçerli cevap kuyruk dosyasının
+yanında saklanır: `/var/lib/alca-pi-agent/machine_events.sqlite3.config.json` (token
+değil, tokenın özeti; başka bir cihazın tokenına aitse kullanılmaz).
+
+| Durum | Ajan |
+| --- | --- |
+| CRM'de giriş tanımlı değil | eskisi gibi **tek pin** (`ALCA_GPIO_BCM`, `ALCA_MEASUREMENT_MODE`); kayıtta `input` yok |
+| CRM sürümü bu adresi bilmiyor (404/405) | tek pin, eskisi gibi |
+| Girişler tanımlı | her giriş kendi okuyucusuyla; kayıt `input` koduyla gider |
+| Açılış, önbellek var | önbellekteki düzenle **hemen** başlar (sayım ağı beklemez); CRM cevabı gelince sürüm farklıysa geçer |
+| Açılış, önbellek yok, CRM'e ulaşılamıyor | `ALCA_HTTP_TIMEOUT` (5 sn) bekler, sonra tek pinle başlar; cevap gelince geçer |
+| CRM tokenı tanımıyor (403) ya da geçici hata | mevcut düzen sürer, günlüğe bir kez uyarı |
+| CRM'deki düzen kullanılamaz (aynı pin iki girişte, bozuk ayar, geçersiz pin) | düzen **bütünüyle** reddedilir, mevcut düzen sürer; günlükte `HATA: CRM'deki giris duzeni kullanilamadi` |
+
+Düzen açılışta ve `ALCA_CONFIG_REFRESH_SECONDS` aralıkla (öndeğer 300 sn, en az 30;
+`0` = yalnız açılışta) yeniden sorulur. Sürüm (`config_version`) değişince yalnız ayarı
+değişen ya da kalkan girişin okuyucusu durdurulur, pini bırakılır, sonra yenisi açılır;
+değişmeyen giriş kesintisiz sayar. Kuyruktaki kayıtlara dokunulmaz, ölçüm iki kez
+yazılmaz. Süre girişi ayar değiştiği an çalışıyorsa o ana kadarki süre kaydedilir
+(`duration.cut_by_reconfigure: true`); servis durdurulurken davranış eskisi gibidir.
+
+Her girişin günlük sayacı ve sıra numarası (`counter.total`, `counter.daily_sequence`)
+kendinedir; kayıt anahtarı giriş kodunu taşır, iki girişin kaydı çakışmaz. Kuyruk,
+gönderici, kilit ("Tek ajan kuralı") ve yeniden deneme bütün girişler için ortaktır.
+Güncellemeden önce kuyruğa girmiş kayıtlar (`input` alanı yok) aynen gönderilir.
+
+Günlükte (`journalctl -u alca-pi-agent`) düzen `giris duzeni: TEK PIN ...` ya da
+`giris duzeni: COK GIRISLI, 3 giris (surum ...): a=GPIO17 ...` satırıyla, her girişin
+satırları `[a] pulse delta=...` biçiminde görünür.
+
+### `agent_params`: girişin ayarları
+
+Her girişin ayarı Pi'deki ayar dosyasının değerleriyle (`ALCA_PULSE_*`,
+`ALCA_DURATION_*`, öndeğerler aynı) başlar; girişin `agent_params`'ında verilen anahtar
+yalnız o girişte onu ezer. Anahtar, ayar dosyasındaki adın `ALCA_` öneksiz küçük harfli
+hâlidir (birebir): `ALCA_PULSE_EDGE` → `pulse_edge`. Ayar dosyasındaki ad
+(`ALCA_PULSE_EDGE`) da kabul edilir. Anlamları "Pulse Modu" ve "Süre Modu"
+bölümlerindeki gibidir; değerler de ölçerek bulunur ("Ayarı ölçerek bulmak").
+
+| Anahtar | Ayar dosyasındaki ad | Değer |
+| --- | --- | --- |
+| `pull_up` | `ALCA_PULL_UP` | `true` / `false` |
+| `poll_interval_seconds` | `ALCA_POLL_INTERVAL_SECONDS` | saniye, 0'dan büyük |
+| `pulse_edge` | `ALCA_PULSE_EDGE` | `rising` / `falling` (`both` = `rising`) |
+| `pulse_min_active_seconds` | `ALCA_PULSE_MIN_ACTIVE_SECONDS` | saniye |
+| `pulse_rearm_seconds` | `ALCA_PULSE_REARM_SECONDS` | saniye |
+| `pulse_max_active_seconds` | `ALCA_PULSE_MAX_ACTIVE_SECONDS` | saniye |
+| `pulse_min_interval_seconds` | `ALCA_PULSE_MIN_INTERVAL_SECONDS` | saniye |
+| `duration_unit` | `ALCA_DURATION_UNIT` | `seconds` / `minutes` |
+| `min_duration_seconds` | `ALCA_MIN_DURATION_SECONDS` | saniye |
+| `duration_active_level` | `ALCA_DURATION_ACTIVE_LEVEL` | `high` / `low` |
+| `duration_start_stable_seconds` | `ALCA_DURATION_START_STABLE_SECONDS` | saniye |
+| `duration_stop_stable_seconds` | `ALCA_DURATION_STOP_STABLE_SECONDS` | saniye |
+| `duration_dropout_grace_seconds` | `ALCA_DURATION_DROPOUT_GRACE_SECONDS` | saniye |
+| `duration_dropout_log_interval_seconds` | `ALCA_DURATION_DROPOUT_LOG_INTERVAL_SECONDS` | saniye |
+| `daily_reset` | `ALCA_DAILY_RESET` | `true` / `false` |
+
+Pin ve mod girişin kendi alanlarıdır (`gpio_bcm`, `mode`); `agent_params`'ta verilmez.
+Listede olmayan anahtar (ör. yazım hatası, `bounce_seconds`) yok sayılır ve günlüğe
+uyarı yazılır. Bilinen anahtarın bozuk değeri (ör. `pulse_edge: "yukari"`, eksi süre)
+bütün düzeni reddettirir: yanlış süzgeçle saymaktansa mevcut düzen sürer. Örnek:
+
+```json
+{"code": "b", "name": "Kesim", "gpio_bcm": 22, "mode": "pulse",
+ "agent_params": {"pulse_edge": "falling", "pull_up": true, "pulse_rearm_seconds": 0.35}}
+```
+
+### Doğrulama
+
+`diagnose_gpio.py` önbellekteki düzeni okur: `--pin` verilmezse **bütün girişleri
+birlikte**, her birini ajanın o girişe uyguladığı ayarla izler (satırlar `[a GPIO17]`
+etiketiyle). Pi güncellendikten ve ajan CRM'den düzeni bir kez aldıktan sonra:
+
+1. `sudo systemctl stop alca-pi-agent`
+2. Makine kapalı: `sudo python3 /opt/alca-pi-agent/diagnose_gpio.py --is-sayisi 0`;
+   hiçbir girişte `SAYILDI` satırı olmamalı.
+3. Makine gerçek işle çalışırken: `sudo python3 /opt/alca-pi-agent/diagnose_gpio.py`;
+   çıkışta her vuruş girişi için iş sayısı sorulur (ya da baştan `--is-sayisi 20,80`,
+   pinlerin ekrandaki sırasıyla; tek değer her girişe geçer). Özet her giriş için
+   ayrıdır. Süre girişinde iş sayısı sorulmaz, vuruş ayarı önerilmez; özet ajanın kaç
+   çalışma dönemi ve toplam kaç saniye kaydedeceğini yazar.
+4. Tek giriş: `--pin 22` (pin bir girişe aitse o girişin ayarıyla). Elle birkaç pin:
+   `--pin 17,22`. Öneriler o girişin `agent_params`'ına girilir (ayar dosyasına değil).
+5. `sudo systemctl start alca-pi-agent`, sonra günlükte `giris duzeni: COK GIRISLI` satırı
+   ve giriş başına gönderim:
+   `sqlite3 /var/lib/alca-pi-agent/machine_events.sqlite3 "select json_extract(payload,'$.input'), count(*) from event_log where status='sent' group by 1;"`
+
+### Sahadaki Pi'yi güncelleyip iki port açmak
+
+1. Pi'de: `cd ~/alca-pi-agent && bash update.sh`. Çıktıda `Kurulu ajan surumu:
+   2026.11.23` (ya da daha yeni) görünmeli. Bu adımdan sonra Pi eskisi gibi tek pinle
+   sayar.
+2. İkinci sinyal ayrı bir pine (ör. GPIO22, fiziksel 15) bağlanır, GND ortak.
+3. CRM'de cihazın Girişler bölümüne iki satır: `a` = mevcut pin (ör. GPIO27), `b` =
+   GPIO22; modları ve gerekiyorsa `agent_params`.
+4. Ajan değişikliği en geç `ALCA_CONFIG_REFRESH_SECONDS` (5 dk) içinde alır; hemen
+   almak için `sudo systemctl restart alca-pi-agent`. Günlükte `giris duzeni: COK
+   GIRISLI, 2 giris` görünmeli.
+5. "Doğrulama" adımlarıyla iki portun da doğru saydığı denetlenir.
+
 ## Saat
 
 Pi'de pilli saat yoktur. Açılışta saat, son kayıtlı değerden başlar ve internet gelip
@@ -420,6 +580,7 @@ yükü binmez.
 | `timestamp` | ölçüm anı, Pi saatiyle (UTC) |
 | `pulse` / `duration` | vuruşta `edge`, `active_seconds`; sürede başlangıç, bitiş, saniye ve süzülen kopmalar |
 | `gpio`, `host`, `note`, `idempotency_key` | pin bilgisi, Pi'nin adı, not, kayıt anahtarı |
+| `input` | yalnız çok girişli cihazda: kaydı ölçen girişin kodu (`a`, `b`, ...). `gpio` o girişin pini; `counter` (toplam, sıra) o girişindir; kayıt anahtarı giriş kodunu taşır. Tek pinli cihazda alan yoktur ("Çok girişli (çok portlu) cihaz") |
 | `agent_version` | kaydı **gönderen** ajanın sürümü. Alan yoksa kaydı 2026-09-30 öncesi bir ajan gönderdi |
 | `measured_by_version` | vuruşu **ölçen** ajanın sürümü; ölçüm anında kuyruğa yazılır. `null` = ölçüm, bu alanı bilmeyen (2026-09-30 öncesi) bir ajanın kuyruğundan kaldı ve güncellemeden sonra gönderildi |
 | `clock_synced` | ölçüm anında Pi saati internetten eşitlenmiş miydi: `true` / `false`; `null` = bilinmiyor |
