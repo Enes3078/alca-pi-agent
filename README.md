@@ -68,7 +68,13 @@ baştan sona kontrol edilir. Sahte vuruşların çoğu yazılımdan değil kablo
    - Kontak 3,3 V pini ile giriş pini arasındaysa: giriş ile GND arasına 10 kΩ direnç
      ve 100 nF kondansatör takılır. Ayar: `ALCA_PULL_UP=false`, `ALCA_PULSE_EDGE=rising`.
    - Kontak giriş pini ile GND arasındaysa: giriş ile 3,3 V arasına 4,7–10 kΩ direnç
-     takılır. Ayar: `ALCA_PULL_UP=true`, `ALCA_PULSE_EDGE=falling`.
+     takılır. Pull-up açıkken ajan seviyeyi **ters** okur: kontak kapalı (pin GND'de)
+     = 1, açık = 0 ("Pull-up ve okunan seviye"). NO (normalde açık, işte kapanan)
+     kontakta ayar: `ALCA_PULL_UP=true`, `ALCA_PULSE_EDGE=rising` (süre modunda
+     `ALCA_DURATION_ACTIVE_LEVEL=high`). NC (normalde kapalı, işte açılan) kontakta:
+     `ALCA_PULL_UP=true`, `ALCA_PULSE_EDGE=falling` (süre modunda `low`).
+     26.11.2026'ya kadar bu satır kontak tipini ayırmadan `falling` diyordu; NO kontakla
+     o ayarla kurulmuş Pi `rising`'e çevrilir (aşağıda "Belge eskiden falling diyordu").
 4. **Makine kapalıyken giriş boşta kalmamalı.** Deneme: servis durdurulur
    (`sudo systemctl stop alca-pi-agent`), makine kapatılır,
    `sudo python3 /opt/alca-pi-agent/diagnose_gpio.py --is-sayisi 0` 10 dakika
@@ -90,6 +96,60 @@ baştan sona kontrol edilir. Sahte vuruşların çoğu yazılımdan değil kablo
     başındaki eşitlik denetimi yapılır. `update.sh` kurulu sürümü yazar; sürüm ajanın
     açılış satırında (`journalctl -u alca-pi-agent`) ve CRM'e giden her kayıtta
     (ölçen: `measured_by_version`, gönderen: `agent_version`) da görünür.
+
+## Pull-up ve okunan seviye
+
+Ajan ve `diagnose_gpio.py` pinin **fiziksel** seviyesini değil gpiozero'nun verdiği
+değeri (`value`) okur. gpiozero `DigitalInputDevice(pin, pull_up=True)` bu değeri
+kendiliğinden **ters** verir: pin GND'deyken (kontak kapalı) `value` 1, boştayken
+(iç direnç pini 3,3 V'a çeker) 0. `ALCA_PULSE_EDGE` ve `ALCA_DURATION_ACTIVE_LEVEL`
+(CRM girişinde `pulse_edge`, `duration_active_level`) bu **okunan** değere göredir.
+
+| Bağlantı | `ALCA_PULL_UP` | Boşta okunan | İşte okunan | Vuruş kenarı | Süre seviyesi |
+| --- | --- | --- | --- | --- | --- |
+| 3,3 V sinyal (optokuplör, seviye dönüştürücü) ya da kontak 3,3 V ile pin arasında, pin–GND arasında 10 kΩ | `false` | 0 | 1 | `rising` | `high` |
+| NO kontak (normalde açık, işte kapanır) pin ile GND arasında (iç pull-up, istenirse ek 4,7–10 kΩ pin–3,3 V) | `true` | 0 | 1 | `rising` | `high` |
+| NC kontak (normalde kapalı, işte açılır) pin ile GND arasında, pull-up açık | `true` | 1 | 0 | `falling` | `low` |
+| Kontak pin ile GND arasında, pin–3,3 V dış direnç var, iç pull-up KAPALI | `false` | 1 | 0 | `falling` | `low` |
+
+Kural kısaca: makine boşta dururken `diagnose_gpio.py` açılışta `initial=0` gösteriyorsa
+`rising` / `high`, `initial=1` gösteriyorsa `falling` / `low`. Pull-up açıkken bu,
+NO kontakta `rising` / `high`, NC kontakta `falling` / `low` demektir.
+
+NO kontakta yanlış birleşimin belirtisi (`pull_up=true` + `falling`): ajan işler
+ARASINDAKİ boşluğu "aktif" sayar. Boşluk `ALCA_PULSE_MAX_ACTIVE_SECONDS`'tan (öndeğer
+10 sn) uzunsa vuruş günlükte `pulse ignored reason=active_too_long` ile düşer; kısa
+boşluklu makinede sayım tutar gibi görünür ama vuruş işin değil boşluğun sonunda
+sayılır. Süre modunda NO kontak + `pull_up=true` + `low` makinenin DURDUĞU süreyi
+çalışma sayar. Kontak tipini yazılım bilemez; bu yüzden uyarılar yalnız kanıtla çıkar:
+ajan, pin açılışta aktif (0) okunuyorsa ve ilk `active_too_long` düşüşünde günlüğe
+`UYARI: pull_up=true ile pulse_edge=falling ...` yazar; `diagnose_gpio.py` açılışta
+pin aktif okunuyorsa, özette de vuruş "aktif çok uzun" diye düştüyse yazar. Boşta 1
+okunan NC kurulum uyarı görmez. Kurulum sihirbazı mevcut ayarı korur, yalnız NO/NC
+farkını yazar.
+
+NC kontak çok kısa açılıyorsa (ör. röle tam çekmediği için birkaç ms) vuruş
+`ALCA_PULSE_MIN_ACTIVE_SECONDS`'tan kısa kalıp sayılmaz: `diagnose_gpio.py` ile açılma
+süresi ölçülür, `pulse_min_active_seconds` ve `poll_interval_seconds` buna göre
+küçültülür. Önce kablo ve röle beslemesi düzeltilir; kısa süre ancak bundan sonra
+ayarla karşılanır.
+
+**Ajan neden düzeltilmedi:** okumayı fiziksel seviyeye çevirmek, sahada `pull_up=true`
+ile çalışan her kurulumun anlamını bir güncellemeyle sessizce tersine çevirirdi (doğru
+ayarlı `rising` kurulumlar boşluğu saymaya başlardı). Bu yüzden ajan davranışı
+korundu; belge, sihirbaz, teşhis aracı ve CRM ipuçları düzeltildi.
+
+**Belge eskiden falling diyordu.** 26.11.2026'ya kadar "Kablolama kontrol listesi" 3.
+madde, kontak pin ile GND arasındayken kontak tipini ayırmadan `ALCA_PULL_UP=true`,
+`ALCA_PULSE_EDGE=falling` diyordu; bu NO kontakta ters. O ayarla kurulmuş Pi'de:
+`sudo systemctl stop alca-pi-agent`, makine boştayken
+`sudo python3 /opt/alca-pi-agent/diagnose_gpio.py --is-sayisi 0` çalıştırılır.
+`initial=0` ve uyarı satırı görünüyorsa kontak NO'dur: ayar `bash install.sh
+--configure` ile `rising` yapılır, çok girişli cihazda CRM'de girişin `pulse_edge`
+ayarı `rising` yapılır. `initial=1` görünüyorsa kontak NC'dir ve `falling` doğrudur.
+Sahadaki ilk örnek 26.11.2026 Vakum-1 (giriş `a`, BCM22, kuru röle kontağı GPIO22–GND):
+önce NO kontakla `rising` yapıldı, röle tam çekmediği için NC kontağa geçildi ve
+`falling` ile sayıyor.
 
 ## CRM Tarafı
 
@@ -215,10 +275,12 @@ Asıl koruma, ayarların makineye göre **ölçülerek** seçilmesidir (aşağı
 Öndeğerler bilerek tarafsızdır ve değiştirilmez: değişirlerse sahadaki her kurulumun
 sayımı değişir.
 
-`ALCA_PULSE_EDGE`:
+`ALCA_PULSE_EDGE` (ajanın **okuduğu** değere göre; pull-up açıkken ters, "Pull-up ve
+okunan seviye"):
 
-- `rising`: boşta pin 0, vuruşta 1 (en yaygın).
-- `falling`: boşta pin 1, vuruşta 0.
+- `rising`: boşta 0, vuruşta 1 okunur (en yaygın; pull-up açık + kontak pin ile GND
+  arasında da budur).
+- `falling`: boşta 1, vuruşta 0 okunur (pull-up kapalı + pini 3,3 V'a çeken dış direnç).
 - `both`: eski bir ayardır ve `rising` ile **aynı** çalışır: tam çevrimi 1 adet sayar,
   her 0/1 değişimini ayrı saymaz. Belge bir dönem aksini söylüyordu, ama kod hiçbir
   zaman öyle saymadı. Kodu belgeye uydurmak, `both` ayarlı cihazların bir güncellemeyle
@@ -351,7 +413,8 @@ ALCA_DURATION_DROPOUT_LOG_INTERVAL_SECONDS=30
 ALCA_DAILY_RESET=true
 ```
 
-GPIO yüksek olunca süre başlar. GPIO kısa süre 0'a düşüp
+Ajanın okuduğu değer 1 olunca (`high`) süre başlar; pull-up açıkken kontak kapalı = 1
+okunur, yine `high` seçilir ("Pull-up ve okunan seviye"). Değer kısa süre 0'a düşüp
 `ALCA_DURATION_DROPOUT_GRACE_SECONDS` dolmadan tekrar 1 olursa bu kopma
 parazit kabul edilir ve çalışma bölünmez. Sinyal bu süre boyunca kesintisiz 0
 kalırsa gerçek duruş kabul edilip tek kayıt olarak toplam süre gönderilir.
@@ -479,12 +542,18 @@ bölümlerindeki gibidir; değerler de ölçerek bulunur ("Ayarı ölçerek bulm
 Pin ve mod girişin kendi alanlarıdır (`gpio_bcm`, `mode`); `agent_params`'ta verilmez.
 Listede olmayan anahtar (ör. yazım hatası, `bounce_seconds`) yok sayılır ve günlüğe
 uyarı yazılır. Bilinen anahtarın bozuk değeri (ör. `pulse_edge: "yukari"`, eksi süre)
-bütün düzeni reddettirir: yanlış süzgeçle saymaktansa mevcut düzen sürer. Örnek:
+bütün düzeni reddettirir: yanlış süzgeçle saymaktansa mevcut düzen sürer. Örnek
+(NO kuru kontak pin ile GND arasında; pull-up açıkken kontak kapalı = 1, kenar `rising`):
 
 ```json
 {"code": "b", "name": "Kesim", "gpio_bcm": 22, "mode": "pulse",
- "agent_params": {"pulse_edge": "falling", "pull_up": true, "pulse_rearm_seconds": 0.35}}
+ "agent_params": {"pull_up": true, "pulse_edge": "rising", "pulse_rearm_seconds": 0.35}}
 ```
+
+`pull_up: true` ile `pulse_edge: "falling"` (ya da süre girişinde
+`duration_active_level: "low"`) yalnız NC kontakta doğrudur, NO kontakta terstir; CRM
+ekranı bu birleşimde kontak tipini sorgulatan bir not gösterir, ajan kanıt görürse
+günlüğe yazar ("Pull-up ve okunan seviye").
 
 ### Doğrulama
 

@@ -334,6 +334,7 @@ class EnvTests(unittest.TestCase):
 import argparse
 import bisect
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -2385,6 +2386,350 @@ class CokGirisBelgesiTests(unittest.TestCase):
         self.assertEqual(_env_ornegi()["ALCA_CONFIG_REFRESH_SECONDS"], "300")
         with _ortam():
             self.assertEqual(load_config().config_refresh_seconds, 300.0)
+
+
+# ---------------------------------------------------------------------------
+# Pull-up ve okunan seviye (26.11.2026, Vakum-1)
+#
+# gpiozero DigitalInputDevice(pin, pull_up=True) seviyeyi TERS verir: pin GND'de
+# (kontak kapalı) value 1, boşta 0. Ajan value'yu okur; kenar/seviye bu okunan
+# değere göredir. Belge kontak pin–GND için kontak tipini ayırmadan pull_up=true +
+# falling diyordu: NO kontakta ters, NC kontakta doğru. Ajan geriye uyum için
+# DEĞİŞMEDİ, uyarılar kanıtla çıkar; belge/sihirbaz/diagnose/CRM düzeltildi.
+# ---------------------------------------------------------------------------
+
+
+def _gercek_gpiozero():
+    """Gerçek gpiozero ve MockFactory; kurulu değilse (None, None).
+
+    Bu dosya en üstte gpiozero yerine boş bir modül koyar (Pi dışında ajan içe
+    aktarılabilsin diye). Gerçeği, yer tutucuyu geçici kaldırıp alır ve yer
+    tutucuyu geri koyar: öbür testler etkilenmez. Testler gerçeği
+    ``mock.patch.dict(sys.modules, ...)`` ile yalnız kendi süreleri boyunca takar.
+    """
+    yer_tutucu = sys.modules.get("gpiozero")
+    if yer_tutucu is not None and getattr(yer_tutucu, "__file__", None):
+        gercek = yer_tutucu
+    else:
+        sys.modules.pop("gpiozero", None)
+        try:
+            gercek = importlib.import_module("gpiozero")
+        except ImportError:
+            gercek = None
+        finally:
+            if yer_tutucu is not None:
+                sys.modules["gpiozero"] = yer_tutucu
+    if gercek is None:
+        return None, None
+    with mock.patch.dict(sys.modules, {"gpiozero": gercek}):
+        mock_modulu = importlib.import_module("gpiozero.pins.mock")
+    return gercek, mock_modulu.MockFactory
+
+
+GPIOZERO, MOCK_FACTORY = _gercek_gpiozero()
+
+
+class _KuruKontak:
+    """Pin ile GND arasındaki kuru röle kontağı (gerçek gpiozero MockFactory pini).
+
+    ``kapali(an)`` True iken pin GND'ye çekilir (fiziksel LOW); açıkken pull-up
+    pini 3,3 V'ta tutar (fiziksel HIGH). Sanal saat ilerledikçe pin sürülür.
+    """
+
+    def __init__(self, kontaklar, saat):
+        self.kontaklar = kontaklar
+        self.saat = saat
+        self.cihazlar = {}
+
+    def DigitalInputDevice(self, pin, pull_up=False):  # noqa: N802 (gpiozero adı)
+        cihaz = GPIOZERO.DigitalInputDevice(pin, pull_up=pull_up)
+        self.cihazlar[pin] = cihaz
+        self.sur()
+        return cihaz
+
+    def sur(self):
+        for pin, cihaz in self.cihazlar.items():
+            if cihaz.closed:
+                continue
+            if self.kontaklar[pin](self.saat[0]):
+                cihaz.pin.drive_low()
+            else:
+                cihaz.pin.drive_high()
+
+
+class _KontakliDurdurma(_SanalDurdurma):
+    def __init__(self, saat, bitis, kontak, **kwargs):
+        super().__init__(saat, bitis, **kwargs)
+        self.kontak = kontak
+
+    def wait(self, sure):
+        bitti = super().wait(sure)
+        self.kontak.sur()
+        return bitti
+
+
+@unittest.skipUnless(GPIOZERO is not None, "gpiozero kurulu degil (Pi'de python3-gpiozero; yerelde pip install gpiozero)")
+class PullUpGercekGpiozeroTests(unittest.TestCase):
+    """Gerçek gpiozero (MockFactory) + gerçek ölçüm kodu (run_pulse_mode / run_duration_mode)."""
+
+    def setUp(self):
+        self._sys = mock.patch.dict(sys.modules, {"gpiozero": GPIOZERO})
+        self._sys.start()
+        self.addCleanup(self._sys.stop)
+        onceki = GPIOZERO.Device.pin_factory
+        GPIOZERO.Device.pin_factory = MOCK_FACTORY()
+        self.addCleanup(setattr, GPIOZERO.Device, "pin_factory", onceki)
+        self.addCleanup(lambda: GPIOZERO.Device.pin_factory.reset())
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.saat = [0.0]
+        self.kuyruk = PersistentQueue(Path(self._tmp.name) / "q.sqlite3", boot_id="t", monotonic=lambda: self.saat[0])
+
+    def _calistir(self, config, kapali, bitis):
+        kontak = _KuruKontak({config.gpio_bcm: kapali}, self.saat)
+        cikti = io.StringIO()
+        kos = alca_pi_agent.run_duration_mode if config.measurement_mode == "duration" else alca_pi_agent.run_pulse_mode
+        with mock.patch.object(alca_pi_agent, "DigitalInputDevice", kontak.DigitalInputDevice), \
+                mock.patch.object(alca_pi_agent, "time", _SahteZaman(self.saat)), \
+                contextlib.redirect_stdout(cikti):
+            kos(config, self.kuyruk, _KontakliDurdurma(self.saat, bitis, kontak))
+        return cikti.getvalue()
+
+    def _kayitlar(self):
+        with sqlite3.connect(self.kuyruk.db_path) as conn:
+            return [json.loads(s[0]) for s in conn.execute("SELECT payload FROM events ORDER BY id")]
+
+    def test_pull_up_seviyeyi_ters_verir(self):
+        """Saha olgusu: pull_up=True iken boşta 0, pin GND'de 1 (gpiozero active_state=False)."""
+        cihaz = GPIOZERO.DigitalInputDevice(22, pull_up=True)
+        self.addCleanup(cihaz.close)
+        self.assertEqual(cihaz.value, 0)          # boşta: fiziksel HIGH
+        self.assertTrue(cihaz.pin.state)
+        cihaz.pin.drive_low()                      # kontak kapandı: fiziksel LOW
+        self.assertEqual(cihaz.value, 1)
+        cihaz.pin.drive_high()
+        self.assertEqual(cihaz.value, 0)
+        duz = GPIOZERO.DigitalInputDevice(23, pull_up=False)
+        self.addCleanup(duz.close)
+        self.assertEqual(duz.value, 0)
+        duz.pin.drive_high()
+        self.assertEqual(duz.value, 1)            # pull-up kapalı: okunan = fiziksel
+
+    # Vakum-1 gibi: işler arası uzun bekleme (30+ sn), kontak her işte 0,5 sn kapanır.
+    UZUN_BOSLUK = staticmethod(_vurus(5.0, 40.0, 80.0, aktif=0.5))
+
+    def test_kuru_kontak_pull_up_rising_her_isi_sayar(self):
+        config = _taban(gpio_bcm=22, pull_up=True, pulse_edge="rising", poll_interval_seconds=0.01)
+        cikti = self._calistir(config, self.UZUN_BOSLUK, 100.0)
+        kayitlar = self._kayitlar()
+        self.assertEqual(len(kayitlar), 3)
+        for kayit in kayitlar:
+            self.assertAlmostEqual(kayit["pulse"]["active_seconds"], 0.5, delta=0.02)
+        self.assertNotIn("active_too_long", cikti)
+        self.assertNotIn("UYARI: pull_up", cikti)
+
+    def test_kuru_kontak_pull_up_falling_boslugu_sayar_uzun_bosluk_duser(self):
+        """Eski belgedeki ayar: boşluk 'aktif' sanılır, max_active'ten uzun boşlukta vuruş düşer.
+        Davranış geriye uyum için korunur; ajan açılışta uyarır."""
+        config = _taban(gpio_bcm=22, pull_up=True, pulse_edge="falling", poll_interval_seconds=0.01)
+        cikti = self._calistir(config, self.UZUN_BOSLUK, 100.0)
+        self.assertEqual(self._kayitlar(), [])
+        self.assertEqual(cikti.count("pulse ignored reason=active_too_long"), 2)
+        self.assertIn("UYARI: pull_up=true ile pulse_edge=falling", cikti)
+        self.assertIn("dogrusu rising", cikti)
+
+    def test_nc_kontak_pull_up_falling_kisa_acilmalari_sayar_uyarmaz(self):
+        """Vakum-1 (26.11 akşam): NC kontak boşta kapalı (1 okunur), her işte ~7 ms açılır (0).
+        pull_up + falling burada DOĞRU; açılışta boşta 1 okunduğu için uyarı yazılmaz."""
+        acilir = lambda an: any(bas <= an < bas + 0.007 for bas in (2.0, 5.0, 9.0))  # noqa: E731
+        config = _taban(gpio_bcm=22, pull_up=True, pulse_edge="falling", pulse_min_active_seconds=0.003,
+                        poll_interval_seconds=0.001, pulse_max_active_seconds=3600)
+        cikti = self._calistir(config, lambda an: not acilir(an), 12.0)
+        kayitlar = self._kayitlar()
+        self.assertEqual(len(kayitlar), 3)
+        for kayit in kayitlar:
+            self.assertAlmostEqual(kayit["pulse"]["active_seconds"], 0.007, delta=0.0015)
+        self.assertNotIn("UYARI", cikti)
+
+    def test_kisa_boslukta_falling_eskisi_gibi_boslugu_sayar(self):
+        """Geriye uyum: kısa boşluklu makinede pull_up + falling bugün de sayıyordu
+        (boşluğu); güncelleme bu sayımı değiştirmez."""
+        sinyal = _vurus(1.0, 3.0, 5.0, 7.0, aktif=0.3)
+        falling = self._calistir(_taban(gpio_bcm=22, pull_up=True, pulse_edge="falling", poll_interval_seconds=0.01),
+                                 sinyal, 10.0)
+        bosluklar = self._kayitlar()
+        self.assertEqual(len(bosluklar), 3)        # 1,3-3,0 / 3,3-5,0 / 5,3-7,0
+        for kayit in bosluklar:
+            self.assertAlmostEqual(kayit["pulse"]["active_seconds"], 1.7, delta=0.02)
+        self.assertIn("UYARI: pull_up=true", falling)
+
+    def test_sure_pull_up_high_calismayi_low_durmayi_olcer(self):
+        calisma = lambda an: 10.0 <= an < 40.0 or 70.0 <= an < 75.0  # noqa: E731 (kontak kapalı = çalışıyor)
+        high = self._calistir(
+            _taban(gpio_bcm=22, pull_up=True, measurement_mode="duration", duration_active_level="high",
+                   poll_interval_seconds=0.01), calisma, 90.0)
+        sureler = [k["duration"]["seconds"] for k in self._kayitlar()]
+        self.assertEqual(len(sureler), 2)
+        self.assertAlmostEqual(sureler[0], 30.0, delta=0.05)
+        self.assertAlmostEqual(sureler[1], 5.0, delta=0.05)
+        self.assertNotIn("UYARI: pull_up", high)
+
+        with sqlite3.connect(self.kuyruk.db_path) as conn:
+            conn.execute("DELETE FROM events")
+        self.saat[0] = 0.0
+        GPIOZERO.Device.pin_factory.reset()
+        low = self._calistir(
+            _taban(gpio_bcm=22, pull_up=True, measurement_mode="duration", duration_active_level="low",
+                   poll_interval_seconds=0.01), calisma, 90.0)
+        sureler = [k["duration"]["seconds"] for k in self._kayitlar()]
+        self.assertEqual(len(sureler), 1)          # 40-70: makinenin DURDUĞU süre
+        self.assertAlmostEqual(sureler[0], 30.0, delta=0.05)
+        self.assertIn("UYARI: pull_up=true ile duration_active_level=low", low)
+
+
+class SeviyeUyarisiTests(unittest.TestCase):
+    """Uyarı kuralı tek kaynak (alca_pi_agent.seviye_uyarisi); okuma değişmedi."""
+
+    def test_yalniz_pull_up_ve_aktif_sifirda_uyarir(self):
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(False, False))
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(False, True))
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(True, True))
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(True, pulse_active_level("both")))
+        vurus = alca_pi_agent.seviye_uyarisi(True, pulse_active_level("falling"))
+        self.assertIn("pulse_edge=falling", vurus)
+        self.assertIn("dogrusu rising", vurus)
+        self.assertIn("kontak kapali (pin GND'de) = 1", vurus)
+        self.assertIn("yalniz NC (normalde kapali) kontakta dogrudur", vurus)
+        sure = alca_pi_agent.seviye_uyarisi(True, False, "duration")
+        self.assertIn("duration_active_level=low", sure)
+        self.assertIn("dogrusu high", sure)
+        # Kanıt: pin açılışta boşta 1 okunuyorsa (NC) uyarı yok; 0 okunuyorsa uyarı + kanıt.
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(True, False, initial=True))
+        self.assertIsNone(alca_pi_agent.seviye_uyarisi(True, False, "duration", initial=True))
+        self.assertIn("Pin su an 0 (aktif) okunuyor", alca_pi_agent.seviye_uyarisi(True, False, initial=False))
+
+    def test_okuma_degismedi(self):
+        """Geriye uyum: kenarın anlamı aynı (pull_up'tan bağımsız); ajan value'yu çevirmez."""
+        self.assertIs(pulse_active_level("rising"), True)
+        self.assertIs(pulse_active_level("falling"), False)
+        kaynak = (BURASI / "alca_pi_agent.py").read_text(encoding="utf-8")
+        self.assertEqual(kaynak.count("DigitalInputDevice(config.gpio_bcm, pull_up=config.pull_up)"), 2)
+        self.assertEqual(kaynak.count("detector.feed(bool(pin.value), "), 2)
+
+    def test_diagnose_acilis_satirlari(self):
+        ayar = {"pull_up": True, "edge": "rising"}
+        satirlar = diagnose_gpio.seviye_satirlari(ayar, active_level=True, sure_modu=False, initial=False)
+        self.assertEqual(len(satirlar), 1)
+        self.assertIn("value TERS okunur", satirlar[0])
+        ters = diagnose_gpio.seviye_satirlari(
+            {"pull_up": True, "edge": "falling"}, active_level=False, sure_modu=False, initial=False)
+        metin = "\n".join(ters)
+        self.assertIn("UYARI: pull_up=true ile pulse_edge=falling", metin)
+        self.assertIn("Pin su an 0 (aktif) okunuyor", metin)
+        self.assertNotIn("Not: pin su an AKTIF", metin)  # aynı kanıt iki kez yazılmaz
+        # NC kontak: boşta 1 okunur, pull_up + falling doğru; yalnız açıklama.
+        nc = diagnose_gpio.seviye_satirlari(
+            {"pull_up": True, "edge": "falling"}, active_level=False, sure_modu=False, initial=True)
+        self.assertEqual(len(nc), 1)
+        self.assertIn("NC kontakta falling/low", nc[0])
+        # Pull-up kapalıyken açıklama yok; boşta aktif okunuyorsa yine not düşülür.
+        duz = diagnose_gpio.seviye_satirlari(
+            {"pull_up": False, "edge": "rising"}, active_level=True, sure_modu=True, initial=True)
+        self.assertEqual(len(duz), 1)
+        self.assertIn("duration_active_level=low", duz[0])
+
+    def test_diagnose_ozet_satirlari(self):
+        ayar = {"pull_up": True, "edge": "falling", "max_active": 10.0}
+        metin = "\n".join(diagnose_gpio.seviye_ozeti_satirlari(ayar, active_level=False, sure_modu=False, takili=2))
+        self.assertIn("UYARI: pull_up=true", metin)
+        self.assertIn("ters kenari kalicilastirir", metin)
+        # Düşen vuruş yoksa kanıt yok: NC kurulum özette uyarı görmez.
+        self.assertEqual(diagnose_gpio.seviye_ozeti_satirlari(ayar, active_level=False, sure_modu=False), [])
+        self.assertIn("'Aktif cok uzun' diye sayilmayan vurus: 2 (max_active=10 sn)", metin)
+        dogru = {"pull_up": True, "edge": "rising", "max_active": 10.0}
+        self.assertEqual(diagnose_gpio.seviye_ozeti_satirlari(dogru, active_level=True, sure_modu=False), [])
+        takili = "\n".join(diagnose_gpio.seviye_ozeti_satirlari(dogru, active_level=True, sure_modu=False, takili=1))
+        self.assertIn("pulse_edge=falling (ALCA_PULSE_EDGE)", takili)
+        self.assertIn("ALCA_PULSE_MAX_ACTIVE_SECONDS en uzun gercek isten uzun olmali", takili)
+
+    def test_diagnose_takili_vurusu_sayar(self):
+        ayar = {"pull_up": True, "edge": "falling", "min_active": 0.02, "rearm": 0.2, "max_active": 10.0,
+                "min_interval": 0.2}
+
+        class Pin:
+            value = 0
+
+        pin = Pin()
+        with mock.patch.object(diagnose_gpio, "time", types.SimpleNamespace(monotonic=lambda: saat[0])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            saat = [0.0]
+            iz = diagnose_gpio.PinIzleyici(ayar, pin, debounce=0.005, baslangic=0.0)
+            for an, deger in ((0.0, 1), (0.5, 1), (1.0, 0), (1.5, 0), (20.0, 1), (20.5, 1)):
+                saat[0] = an
+                pin.value = deger
+                iz.oku()
+        self.assertEqual(iz.takili, 1)
+        self.assertEqual(iz.ajan_sayisi, 0)
+
+
+class PullUpBelgesiTests(unittest.TestCase):
+    """Belge, sihirbaz ve örnek ayar: pull-up açıkken rising / high."""
+
+    def test_readme_kontak_gnd_icin_rising_der(self):
+        metin = (BURASI / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("takılır. Ayar: `ALCA_PULL_UP=true`, `ALCA_PULSE_EDGE=falling`", metin)
+        self.assertIn("kontakta ayar: `ALCA_PULL_UP=true`, `ALCA_PULSE_EDGE=rising`", metin)
+        self.assertIn("| NC kontak (normalde kapalı, işte açılır)", metin)
+        self.assertIn("\n## Pull-up ve okunan seviye\n", metin)
+        self.assertNotIn('"pulse_edge": "falling", "pull_up": true', metin)
+
+    def test_sihirbaz_eski_yanlis_uyariyi_tasimaz(self):
+        metin = (BURASI / "install.sh").read_text(encoding="utf-8")
+        self.assertNotIn('[ "$pull_up" = "true" ] && [ "$pulse_edge" = "rising" ]', metin)
+        self.assertNotIn("bosta pin 1", metin)
+        # Kontak tipini sihirbaz bilemez: mevcut ayarı kendiliğinden çevirmez (NC'de falling doğru).
+        self.assertNotIn('edge_onerisi="rising"', metin)
+        self.assertIn("yalniz NC (normalde kapali, iste acilan) kontakta dogrudur", metin)
+
+    def test_sihirbaz_pull_up_falling_korur_ve_nc_notu_yazar(self):
+        """write_env_file'ı gerçekten koşar: pull_up=true + falling Enter'la korunur (NC'de doğru),
+        sihirbaz NO/NC farkını yazar; eski yanlış 'uyusmaz' uyarısı yok."""
+        if shutil.which("bash") is None:
+            self.skipTest("bash yok")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env = tmp / "alca-pi-agent.env"
+            env.write_text(
+                "ALCA_CRM_URL=https://ornek.test\nALCA_DEVICE_TOKEN=tok\nALCA_GPIO_BCM=22\nALCA_PULL_UP=true\n"
+                "ALCA_MEASUREMENT_MODE=pulse\nALCA_PULSE_EDGE=falling\n", encoding="utf-8")
+            cevaplar = tmp / "cevaplar"
+            cevaplar.write_text("\n" * 40, encoding="utf-8")
+            sahte = tmp / "bin"
+            sahte.mkdir()
+            (sahte / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n', encoding="utf-8")
+            (sahte / "sudo").chmod(0o755)
+            betik = (
+                f'set -euo pipefail; source <(sed -n "/^current_env_value()/,/^}}/p;/^sayi_kucuk_mu()/,/^}}/p;'
+                f'/^ask_default()/,/^}}/p;/^ask_number()/,/^}}/p;/^ask_choice()/,/^}}/p;/^env_quote()/,/^}}/p;'
+                f'/^write_env_file()/,/^}}/p;/^ARALIK_ONERISI_AWK=/p" {BURASI / "install.sh"}); '
+                f'ENV_FILE={env}; SORU_TTY={cevaplar}; SORU_FD=9; YENI_KUYRUK_KLASORU={tmp}/; write_env_file'
+            )
+            sonuc = subprocess.run(
+                ["bash", "-c", betik], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "PATH": f"{sahte}:{os.environ.get('PATH', '')}"},
+            )
+            self.assertEqual(sonuc.returncode, 0, sonuc.stdout + sonuc.stderr)
+            yazilan = env.read_text(encoding="utf-8")
+        self.assertIn("ALCA_PULL_UP=true\n", yazilan)
+        self.assertIn("ALCA_PULSE_EDGE=falling\n", yazilan)
+        self.assertIn("yalniz NC (normalde kapali, iste acilan) kontakta dogrudur", sonuc.stdout)
+        self.assertNotIn("uyusmaz", sonuc.stdout + sonuc.stderr)
+        self.assertNotIn("UYARI", sonuc.stderr)
+
+    def test_ornek_env_ters_okumayi_anlatir(self):
+        metin = (BURASI / "alca-pi-agent.env.example").read_text(encoding="utf-8")
+        self.assertIn("Pull-up acikken ajan seviyeyi TERS okur", metin)
+        self.assertEqual(_env_ornegi()["ALCA_PULL_UP"], "false")  # öndeğer değişmedi
 
 
 if __name__ == "__main__":

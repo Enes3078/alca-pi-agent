@@ -155,8 +155,15 @@ write_env_file() {
   echo "Not: cihazin girisleri CRM'de tanimliysa (Cihaz & Veri > cihaz > Girisler) pinler ve olcum"
   echo "     tipleri oradan gelir; asagidaki pin ve olcum tipi yalniz giris tanimli degilse kullanilir."
   gpio_bcm="$(ask_number "GPIO BCM pin numarasi (fiziksel pin 13 icin 27, fiziksel pin 11 icin 17)" "$(current_env_value ALCA_GPIO_BCM || true)" 27 integer)"
-  echo "Pull-up: false = kontak 3,3V ile pin arasinda (bosta pin 0);"
-  echo "         true  = kontak pin ile GND arasinda (bosta pin 1). README: Kablolama kontrol listesi."
+  # Pull-up acikken gpiozero seviyeyi TERS verir (alca_pi_agent.seviye_uyarisi):
+  # kontak kapali (pin GND'de) = 1, acik = 0. Kenar/seviye sorulari bu OKUNAN
+  # degere goredir: NO kontakta rising / high, NC kontakta falling / low. Kontak
+  # tipini sihirbaz bilemez; mevcut deger korunur, yalniz aciklama yazilir.
+  echo "Pull-up: false = kontak 3,3V ile pin arasinda (pin ile GND arasinda 10k direnc; bosta 0 okunur);"
+  echo "         true  = kontak pin ile GND arasinda. Pull-up acikken ajan seviyeyi TERS okur:"
+  echo "                 kontak kapali (pin GND'de) = 1, acik = 0. NO (normalde acik) kontakta kenar"
+  echo "                 rising / sure seviyesi high; NC (normalde kapali) kontakta falling / low."
+  echo "         README: Kablolama kontrol listesi 3. madde, 'Pull-up ve okunan seviye'."
   pull_up="$(ask_choice "Pull-up kullanilsin mi? true/false" "$(current_env_value ALCA_PULL_UP || true)" false true false)"
   # ALCA_BOUNCE_SECONDS artik sorulmaz ve yazilmaz: Temmuz 2026'dan (391b844) beri
   # kullanilmiyor; daha eski ajanda gpiozero Button bounce_time idi.
@@ -178,7 +185,13 @@ write_env_file() {
     mode="duration"
     duration_unit="seconds"
     min_duration="$(ask_number "En kisa sayilacak sure saniye" "$(current_env_value ALCA_MIN_DURATION_SECONDS || true)" 0.2)"
-    duration_active_level="$(ask_choice "Makine calisirken pin seviyesi high/low" "$(current_env_value ALCA_DURATION_ACTIVE_LEVEL || true)" high high low)"
+    echo "Makine calisirken ajanin OKUDUGU deger: high = 1, low = 0 (pull-up acikken kontak kapali = 1)."
+    duration_active_level="$(ask_choice "Makine calisirken okunan seviye high/low" "$(current_env_value ALCA_DURATION_ACTIVE_LEVEL || true)" high high low)"
+    if [ "$pull_up" = "true" ] && [ "$duration_active_level" = "low" ]; then
+      echo "  Not: pull-up=true ile 'low' yalniz NC (normalde kapali, calisirken acilan) kontakta dogrudur."
+      echo "       NO kontakta 'high' secin; yoksa makinenin DURDUGU sure olculur. Makine bostayken"
+      echo "       diagnose_gpio.py NC'de 'initial=1', NO'da 'initial=0' gosterir (README 'Pull-up ve okunan seviye')."
+    fi
     duration_start_stable="$(ask_number "Baslangic sinyalinin kararlilik suresi (sn)" "$(current_env_value ALCA_DURATION_START_STABLE_SECONDS || true)" 0.20)"
     duration_stop_stable="$(ask_number "Bitis sinyalinin kararlilik suresi (sn)" "$(current_env_value ALCA_DURATION_STOP_STABLE_SECONDS || true)" 0.20)"
     note="$(ask_default "Not" "$(current_env_value ALCA_NOTE || true)")"
@@ -186,9 +199,9 @@ write_env_file() {
   else
     mode="pulse"
     echo
-    echo "Pulse kenari sec:"
-    echo "  rising  : bos 0, vurus 1 ise"
-    echo "  falling : bos 1, vurus 0 ise"
+    echo "Pulse kenari sec (ajanin OKUDUGU degere gore; pull-up acikken kontak kapali = 1):"
+    echo "  rising  : bosta 0, vurusta 1 okunuyorsa (pull-up acik + NO kontak pin ile GND arasinda da budur)"
+    echo "  falling : bosta 1, vurusta 0 okunuyorsa (pull-up acik + NC kontak; ya da pull-up kapali + dis direnc)"
     edge_onerisi="$(current_env_value ALCA_PULSE_EDGE || true)"
     if [ "$edge_onerisi" = "both" ]; then
       # 'both' her zaman rising gibi calisti (tam cevrimi 1 sayar); oneri rising.
@@ -196,9 +209,15 @@ write_env_file() {
       echo "       'rising' secerseniz sayim DEGISMEZ."
     fi
     pulse_edge="$(ask_choice "Pulse kenari" "$edge_onerisi" rising rising falling)"
-    if { [ "$pull_up" = "true" ] && [ "$pulse_edge" = "rising" ]; } || { [ "$pull_up" = "false" ] && [ "$pulse_edge" = "falling" ]; }; then
-      echo "  UYARI: pull-up=$pull_up ile '$pulse_edge' genelde uyusmaz (bosta pin ters seviyede kalir)." >&2
-      echo "         Kablolamayi README 'Kablolama kontrol listesi' 3. maddeye gore kontrol edin." >&2
+    if [ "$pull_up" = "true" ] && [ "$pulse_edge" = "falling" ]; then
+      # Belge 26.11.2026'ya kadar kontak pin-GND icin pull-up=true + falling diyordu: NO kontakta ters.
+      echo "  Not: pull-up=true ile 'falling' yalniz NC (normalde kapali, iste acilan) kontakta dogrudur."
+      echo "       NO kontakta 'rising' secin; yoksa isler ARASINDAKI bosluk vurus sanilir ve bosluk"
+      echo "       ALCA_PULSE_MAX_ACTIVE_SECONDS'tan uzunsa vurus 'takili sinyal' diye duser. Makine bostayken"
+      echo "       diagnose_gpio.py NC'de 'initial=1', NO'da 'initial=0' gosterir (README 'Pull-up ve okunan seviye')."
+    elif [ "$pull_up" = "false" ] && [ "$pulse_edge" = "falling" ]; then
+      echo "  Not: pull-up=false ile 'falling' yalniz pini 3,3V'a ceken DIS direnc varsa dogrudur (bosta 1 okunur)." >&2
+      echo "       Yoksa bosta 0 okunur: 'rising' secin. README 'Kablolama kontrol listesi' 3. madde." >&2
     fi
 
     echo

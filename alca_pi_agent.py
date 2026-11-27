@@ -53,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.11.23"
+AGENT_VERSION = "2026.11.26"
 
 try:
     import requests
@@ -184,6 +184,55 @@ def pulse_active_level(edge: str) -> bool:
     düzeltildi; kurulum sihirbazı artık 'both' önermiyor.
     """
     return edge != "falling"
+
+
+def seviye_uyarisi(
+    pull_up: bool, active_level: bool, mode: str = "pulse", initial: bool | None = None
+) -> str | None:
+    """pull_up açıkken aktif seviye 0 (falling / low) seçilmişse uyarı metni, değilse None.
+
+    YALNIZ uyarır; okumayı değiştirmez. gpiozero ``DigitalInputDevice(pin,
+    pull_up=True)`` seviyeyi kendiliğinden TERS verir (active_state=False):
+    pin GND'deyken (kontak kapalı) ``value`` 1, kontak açıkken (iç direnç pini
+    3,3 V'a çeker) 0. Ajan ve diagnose_gpio.py ``value``'yu okur; yani
+    ``pulse_edge`` / ``duration_active_level`` FİZİKSEL seviyeyi değil ajanın
+    okuduğu değeri anlatır. Kontak pin ile GND arasındaysa:
+    - NO (normalde açık, işte kapanan) kontak: doğrusu rising / high.
+      falling'de işler ARASINDAKİ boşluk 'aktif' sayılır, boşluk
+      pulse_max_active_seconds'tan uzunsa vuruş 'takılı sinyal' diye düşer;
+      low makinenin DURDUĞU süreyi ölçer.
+    - NC (normalde kapalı, işte açılan) kontak: falling / low DOĞRUDUR
+      (boşta 1, işte 0 okunur). Vakum-1 26.11.2026'dan beri böyle sayar.
+    Kontak tipini ajan bilemez; bu yüzden uyarı yalnız KANITLA yazılır:
+    ``initial`` verilmişse yalnız pin o an aktif seviyede (0) okunuyorsa
+    (boşta 1 okunan NC kurulum uyarı görmez); ajan ayrıca ilk 'aktif çok uzun'
+    düşüşünde yazar.
+
+    Okuma bilerek fiziksel seviyeye çevrilmedi (26.11.2026): sahada
+    pull_up=true ile çalışan kurulumların sayımı bir güncellemeyle sessizce
+    terslenirdi. Belge, kurulum sihirbazı, diagnose_gpio.py ve CRM ipuçları
+    düzeltildi.
+    """
+    if not pull_up or active_level:
+        return None
+    if initial is not None and bool(initial) != active_level:
+        return None  # boşta 1 okunuyor: NC kontakla tutarlı
+    if mode == "duration":
+        ayar, no_dogrusu, etki = "duration_active_level=low", "high", "makinenin DURDUGU sure calisma sayilir"
+    else:
+        ayar, no_dogrusu, etki = (
+            "pulse_edge=falling",
+            "rising",
+            "isler ARASINDAKI bosluk vurus sanilir, bosluk max_active'ten uzunsa vurus 'takili sinyal' diye duser",
+        )
+    metin = (
+        f"UYARI: pull_up=true ile {ayar}. Pull-up acikken ajan seviyeyi TERS okur: kontak kapali (pin GND'de) = 1, "
+        f"acik = 0. Bu ayar yalniz NC (normalde kapali) kontakta dogrudur; NO (normalde acik) kontakta dogrusu "
+        f"{no_dogrusu}, yoksa {etki}."
+    )
+    if initial is not None:
+        metin += " Pin su an 0 (aktif) okunuyor: makine bostaysa kontak NO'dur."
+    return metin + " README 'Pull-up ve okunan seviye'."
 
 
 @dataclass(frozen=True)
@@ -1029,6 +1078,10 @@ def run_pulse_mode(
             f"min_interval={config.pulse_min_interval_seconds}s",
             flush=True,
         )
+        uyari = seviye_uyarisi(config.pull_up, active_level, "pulse", initial=bool(pin.value))
+        if uyari:
+            print(f"{etiket}{uyari}", flush=True)
+        takili_ipucu_yazildi = False
         while not stop.is_set():
             result = detector.feed(bool(pin.value), time.monotonic())
             if result and result.get("accepted"):
@@ -1051,6 +1104,12 @@ def run_pulse_mode(
                     f"{etiket}pulse ignored reason={result['reason']} active={result['active_seconds']:.4f}s",
                     flush=True,
                 )
+                if result["reason"] == "active_too_long" and not takili_ipucu_yazildi:
+                    # Kanıt: NO kontakta ters kenarın belirtisi (seviye_uyarisi). Bir kez.
+                    takili_ipucu_yazildi = True
+                    ipucu = seviye_uyarisi(config.pull_up, active_level, "pulse")
+                    if ipucu:
+                        print(f"{etiket}{ipucu}", flush=True)
             stop.wait(config.poll_interval_seconds)
     finally:
         _close_pin(pin)
@@ -1142,6 +1201,9 @@ def run_duration_mode(
             f"dropout_grace={config.duration_dropout_grace_seconds}s",
             flush=True,
         )
+        uyari = seviye_uyarisi(config.pull_up, active_level, "duration", initial=bool(pin.value))
+        if uyari:
+            print(f"{etiket}{uyari}", flush=True)
         while not stop.is_set():
             now = time.monotonic()
             result = detector.feed(bool(pin.value), now)

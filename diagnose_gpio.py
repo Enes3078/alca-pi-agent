@@ -31,6 +31,13 @@ Pin, pull-up, kenar ve süzgeç ayarları /etc/alca-pi-agent.env'den okunur (dos
 yalnız root'a açık: ``sudo`` ile çalıştırın); komut satırı onları ezer. Ajan
 servisi çalışırken pin meşgul olabilir: önce ``sudo systemctl stop alca-pi-agent``.
 
+Ekrandaki ``value`` ajanın OKUDUĞU değerdir, fiziksel seviye değil: pull-up
+açıkken gpiozero onu ters verir (kontak kapalı / pin GND'de = 1, boşta = 0).
+Kenar ve süre seviyesi de bu değere göredir; pull-up açıkken NO (normalde açık)
+kontakta rising / high, NC (normalde kapalı) kontakta falling / low. Araç ters
+görünen birleşimi kanıtla (pin açılışta aktif okunuyorsa, vuruş 'aktif çok uzun'
+diye düşerse) yazar (README "Pull-up ve okunan seviye").
+
 Çok girişli cihaz (README "Çok girişli (çok portlu) cihaz"): ajanın CRM'den
 aldığı son giriş düzeni kuyruk dosyasının yanındaki önbellekte durur. ``--pin``
 verilmezse ve önbellekte giriş varsa BÜTÜN girişler birlikte, her biri ajanın
@@ -73,6 +80,7 @@ from alca_pi_agent import (
     pulse_active_level,
     read_config_cache,
     reader_specs,
+    seviye_uyarisi,
     yeni_yoksa_eski,
 )
 
@@ -874,6 +882,65 @@ def sure_ozeti_satirlari(
     return satirlar
 
 
+def _ters_ayar(active_level: bool, sure_modu: bool) -> str:
+    """Seçili aktif seviyenin tersi, ayar adıyla (ayar dosyası / CRM girişi)."""
+    if sure_modu:
+        return "duration_active_level=" + ("low" if active_level else "high") + " (ALCA_DURATION_ACTIVE_LEVEL)"
+    return "pulse_edge=" + ("falling" if active_level else "rising") + " (ALCA_PULSE_EDGE)"
+
+
+def seviye_satirlari(ayar: dict[str, Any], *, active_level: bool, sure_modu: bool, initial: bool) -> list[str]:
+    """Açılışta pinin OKUNAN seviyesini açıklar (README 'Pull-up ve okunan seviye').
+
+    ``value`` ajanın okuduğu değerdir, fiziksel seviye değil: pull_up açıkken
+    gpiozero onu ters verir (kontak kapalı = 1). Uyarı yalnız kanıtla yazılır:
+    pin o an aktif seviyede okunuyorsa (kural ajanda: alca_pi_agent.seviye_uyarisi).
+    pull_up + falling NC kontakta doğrudur; boşta 1 okunan NC kurulum uyarı görmez.
+    """
+    satirlar: list[str] = []
+    if ayar["pull_up"]:
+        satirlar.append(
+            "  pull_up=true: value TERS okunur (gpiozero): kontak kapali (pin GND'de) = 1, acik = 0. "
+            "NO kontakta rising/high, NC kontakta falling/low."
+        )
+    uyari = seviye_uyarisi(ayar["pull_up"], active_level, "duration" if sure_modu else "pulse", initial=initial)
+    if uyari:
+        satirlar.append(f"  {uyari}")
+    elif bool(initial) == active_level:
+        satirlar.append(
+            f"  Not: pin su an AKTIF okunuyor (initial={int(bool(initial))}). Makine su an is yapmiyorsa ayar ters: "
+            f"dogrusu buyuk olasilikla {_ters_ayar(active_level, sure_modu)}. Makine bostayken value "
+            "rising/high icin 0, falling/low icin 1 olmali."
+        )
+    return satirlar
+
+
+def seviye_ozeti_satirlari(ayar: dict[str, Any], *, active_level: bool, sure_modu: bool, takili: int = 0) -> list[str]:
+    """Özetin sonuna: 'aktif çok uzun' diye düşen vuruşların olası nedeni (yoksa boş).
+
+    NO kontakta ters kenarda ölçümün 'Aktif' süresi işler arası beklemedir;
+    özetin ALCA_PULSE_MAX_ACTIVE_SECONDS önerisi o zaman düşen vuruşu kurtarır
+    ama ters kenarı kalıcılaştırır. Bu yüzden önce kontak tipi ve kenar denetlenir.
+    """
+    if sure_modu or not takili:
+        return []
+    satirlar = [f"'Aktif cok uzun' diye sayilmayan vurus: {takili} (max_active={_yaz(ayar['max_active'])} sn)."]
+    uyari = seviye_uyarisi(ayar["pull_up"], active_level, "pulse")
+    if uyari:
+        satirlar.append(f"  {uyari}")
+        satirlar.append(
+            "  Kontak NO ise once kenar duzeltilip olcum tekrarlanir: yukaridaki 'Aktif' sureler o zaman isler "
+            "arasi beklemedir ve ALCA_PULSE_MAX_ACTIVE_SECONDS onerisi ters kenari kalicilastirir."
+        )
+    else:
+        satirlar.append(
+            "  'Aktif' sureleri isler arasi bekleme kadar uzun, 'Bekleme' sureleri is kadar kisaysa kenar ters: "
+            f"dogrusu {_ters_ayar(active_level, False)}. Degilse is sinyali gercekten uzun: "
+            "ALCA_PULSE_MAX_ACTIVE_SECONDS en uzun gercek isten uzun olmali."
+        )
+    return satirlar
+
+
 class PinIzleyici:
     """Bir pinin canlı görüntüsü (her ham değişim, ajanın kararı) ve kaydı.
 
@@ -907,6 +974,7 @@ class PinIzleyici:
         self.last = bool(pin.value)
         self.ham_sayi = 0
         self.ajan_sayisi = 0
+        self.takili = 0  # 'aktif çok uzun' diye düşen vuruş (ters kenarın belirtisi olabilir)
         self.last_counted = float("-inf")
         self.aktif_basladi = baslangic if self.last == self.active_level else None
         self.kayit = OrnekKaydi()
@@ -944,6 +1012,8 @@ class PinIzleyici:
                 self.ajan_sayisi += 1
                 print(f"{e}  -> AJAN SAYARDI #{self.ajan_sayisi} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
             else:
+                if ajan_sonucu["reason"] == "active_too_long":
+                    self.takili += 1
                 neden = NEDENLER.get(ajan_sonucu["reason"], ajan_sonucu["reason"])
                 print(f"{e}  -> ajan saymazdi: {neden} (aktif {ajan_sonucu['active_seconds']:.3f} sn)", flush=True)
         if sure_sonucu and sure_sonucu["event"] == "started":
@@ -1028,12 +1098,15 @@ def main() -> int:
              f"dosyasindaki pin, o da yoksa {VARSAYILAN_PIN}.",
     )
     parser.add_argument("--pull-up", dest="pull_up", action="store_const", const=True, default=None,
-                        help="GPIO ic pull-up kullan.")
+                        help="GPIO ic pull-up kullan. Pull-up acikken value TERS okunur: kontak kapali "
+                             "(pin GND'de) = 1, acik = 0; NO kontakta rising, NC kontakta falling.")
     parser.add_argument("--no-pull-up", dest="pull_up", action="store_const", const=False,
                         help="GPIO ic pull-down kullan (ajanin ondegeri).")
     parser.add_argument(
         "--edge", choices=["rising", "falling", "both"], default=None,
-        help="rising: bosta 0, vurusta 1. falling: bosta 1, vurusta 0. both: ham gorunumde her "
+        help="Okunan value'ya gore (fiziksel seviyeye degil): rising: bosta 0, vurusta 1. falling: bosta 1, "
+             "vurusta 0. Pull-up acikken kontak kapali = 1 okunur: NO kontakta rising, NC kontakta falling. "
+             "both: ham gorunumde her "
              "degisimi SAYILDI yazar; ajan 'both'u rising gibi sayar.",
     )
     parser.add_argument("--poll", type=float, default=0.002, help="Okuma araligi saniye.")
@@ -1097,6 +1170,8 @@ def main() -> int:
             "Ctrl+C ile cik ve ozeti gor.",
             flush=True,
         )
+        for satir in seviye_satirlari(iz.ayar, active_level=iz.active_level, sure_modu=iz.sure_modu, initial=iz.last):
+            print(f"{iz.etiket}{satir}", flush=True)
 
     try:
         while True:
@@ -1136,6 +1211,8 @@ def main() -> int:
             is_sayisi=is_sayisi,
             kesildi=iz.kayit.kesildi,
         )
+        for satir in seviye_ozeti_satirlari(iz.ayar, active_level=iz.active_level, sure_modu=False, takili=iz.takili):
+            print(satir)
     return 0
 
 
