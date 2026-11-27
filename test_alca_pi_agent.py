@@ -892,7 +892,7 @@ class OlcumOnerisiTests(unittest.TestCase):
         self.assertEqual(
             ayar,
             {"pin": 17, "pull_up": True, "edge": "falling", "min_active": 0.1, "rearm": 0.5,
-             "max_active": 10.0, "min_interval": 0.20},
+             "max_active": 10.0, "min_interval": 0.20, "capture": 0.0},
         )
         # Dosya okunamadıysa ajanın öndeğerleri (pin: fiziksel 13 = GPIO27).
         bos = argparse.Namespace(pin=None, pull_up=None, edge=None, min_active=None, rearm=None,
@@ -900,7 +900,7 @@ class OlcumOnerisiTests(unittest.TestCase):
         self.assertEqual(
             diagnose_gpio.ayarlari_belirle(bos, None),
             {"pin": 27, "pull_up": False, "edge": "rising", "min_active": 0.02, "rearm": 0.20,
-             "max_active": 10.0, "min_interval": 0.20},
+             "max_active": 10.0, "min_interval": 0.20, "capture": 0.0},
         )
 
 
@@ -1369,6 +1369,7 @@ class EskiOnekTests(unittest.TestCase):
         "PULSE_REARM_SECONDS": "0.3",
         "PULSE_MAX_ACTIVE_SECONDS": "11",
         "PULSE_MIN_INTERVAL_SECONDS": "0.4",
+        "PULSE_CAPTURE_SECONDS": "0.07",
         "DURATION_UNIT": "minutes",
         "MIN_DURATION_SECONDS": "1.1",
         "DURATION_START_STABLE_SECONDS": "0.5",
@@ -1526,7 +1527,7 @@ class EskiOnekTests(unittest.TestCase):
                  "UDAR_PULSE_MIN_ACTIVE_SECONDS": "0.05", "UDAR_PULSE_REARM_SECONDS": "0.5",
                  "UDAR_PULSE_MAX_ACTIVE_SECONDS": "12", "UDAR_PULSE_MIN_INTERVAL_SECONDS": "0.3"}
         beklenen = {"pin": 17, "pull_up": True, "edge": "falling", "min_active": 0.05, "rearm": 0.5,
-                    "max_active": 12.0, "min_interval": 0.3}
+                    "max_active": 12.0, "min_interval": 0.3, "capture": 0.0}
         self.assertEqual(diagnose_gpio.ayarlari_belirle(args, dosya), beklenen)
         # İkisi de varsa yeni önek kazanır; yeni anahtar boşsa eskisi okunur.
         dosya.update(ALCA_GPIO_BCM="22", ALCA_PULL_UP="false", ALCA_PULSE_EDGE="", ALCA_PULSE_REARM_SECONDS="")
@@ -2614,7 +2615,11 @@ class SeviyeUyarisiTests(unittest.TestCase):
         self.assertIs(pulse_active_level("falling"), False)
         kaynak = (BURASI / "alca_pi_agent.py").read_text(encoding="utf-8")
         self.assertEqual(kaynak.count("DigitalInputDevice(config.gpio_bcm, pull_up=config.pull_up)"), 2)
-        self.assertEqual(kaynak.count("detector.feed(bool(pin.value), "), 2)
+        # Süre girişi value'yu doğrudan, vuruş girişi önce okuyup (kısa titreşim yakalama
+        # açıksa uzatarak) besler; ikisinde de value çevrilmez.
+        self.assertEqual(kaynak.count("detector.feed(bool(pin.value), "), 1)
+        self.assertEqual(kaynak.count("deger = bool(pin.value)"), 1)
+        self.assertNotIn("not pin.value", kaynak)
 
     def test_diagnose_acilis_satirlari(self):
         ayar = {"pull_up": True, "edge": "rising"}
@@ -2734,3 +2739,106 @@ class PullUpBelgesiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KisaTitresimYakalamaTests(unittest.TestCase):
+    """27.11.2026 kilit açma makinesi: bir iş, yoklamanın göremediği (alt-milisaniye)
+    titreşimlerden oluşur; aralarında 7 sn'ye varan kesinti olur. Kesmeyle yakalanan her
+    titreşim ``pulse_capture_seconds`` uzatılır; ``pulse_rearm_seconds``'tan kısa boşluklu
+    titreşimler TEK iş sayılır. Ayar kapalıyken (0) okuma eskisi gibidir."""
+
+    #: Bir iş: 21 sn'ye yayılmış 8 titreşim (sahadaki ölçüm), ikinci iş 40 sn sonra.
+    IS_1 = (11.504, 16.206, 23.140, 26.004, 26.334, 31.751, 32.477, 32.558)
+    IS_2 = tuple(an + 60.0 for an in IS_1)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _olc(self, config, bitis=120.0):
+        saat = [0.0]
+        titresimler = sorted(self.IS_1 + self.IS_2)
+        pinler = []
+
+        class SahtePin:
+            """Yoklamada hep boşta (1); titreşim yalnız kenar geri çağrısıyla görülür."""
+
+            def __init__(self, *args, **kwargs):
+                self.when_deactivated = None
+                self.when_activated = None
+                self.sira = 0
+                pinler.append(self)
+
+            @property
+            def value(self):
+                while self.sira < len(titresimler) and titresimler[self.sira] <= saat[0]:
+                    self.sira += 1
+                    if self.when_deactivated:
+                        self.when_deactivated()
+                return 1
+
+            def close(self):
+                pass
+
+        class SahteZaman:
+            @staticmethod
+            def monotonic():
+                return saat[0]
+
+        class SanalDurdurma:
+            def is_set(self):
+                return saat[0] >= bitis
+
+            def wait(self, sure):
+                saat[0] = round(saat[0] + sure, 6)
+                return self.is_set()
+
+        kuyruk = PersistentQueue(Path(self._tmp.name) / "kenar.sqlite3", boot_id="test", monotonic=lambda: saat[0])
+        cikti = io.StringIO()
+        with mock.patch.object(alca_pi_agent, "DigitalInputDevice", SahtePin), \
+                mock.patch.object(alca_pi_agent, "time", SahteZaman), contextlib.redirect_stdout(cikti):
+            alca_pi_agent.run_pulse_mode(config, kuyruk, SanalDurdurma())
+        with sqlite3.connect(kuyruk.db_path) as conn:
+            kayitlar = [json.loads(satir[0]) for satir in conn.execute("SELECT payload FROM events ORDER BY id")]
+        return kayitlar, cikti.getvalue()
+
+    def _ayar(self, **kw):
+        temel = dict(crm_url="https://ornek.test", device_token="test", pull_up=True, pulse_edge="falling",
+                     poll_interval_seconds=0.01, pulse_min_active_seconds=0.001, pulse_rearm_seconds=10.0,
+                     pulse_max_active_seconds=3600.0, pulse_min_interval_seconds=2.0)
+        temel.update(kw)
+        return Config(**temel)
+
+    def test_kesik_titresimler_tek_is_sayilir(self):
+        kayitlar, cikti = self._olc(self._ayar(pulse_capture_seconds=0.05))
+        self.assertEqual(len(kayitlar), 2)
+        self.assertIn("capture=0.05s", cikti)
+
+    def test_yakalama_kapaliyken_yoklama_titresimi_gormez(self):
+        kayitlar, cikti = self._olc(self._ayar())
+        self.assertEqual(kayitlar, [])
+        self.assertNotIn("capture=", cikti)
+
+    def test_bosluk_rearmdan_uzunsa_ayri_is(self):
+        # rearm 5 sn: iş içindeki 6,9 sn'lik kesinti işi böler (bu yüzden rearm en uzun kesintiden uzun olmalı).
+        kayitlar, _ = self._olc(self._ayar(pulse_capture_seconds=0.05, pulse_rearm_seconds=5.0))
+        self.assertGreater(len(kayitlar), 2)
+
+    def test_yakalayici_uzatir_ve_aktif_ornek_de_isaretler(self):
+        an = [0.0]
+        y = alca_pi_agent.KenarYakalayici(False, 0.05, saat=lambda: an[0])
+        self.assertTrue(y.deger(True, 0.0))
+        y.isaretle()
+        self.assertFalse(y.deger(True, 0.01))
+        self.assertTrue(y.deger(True, 0.06))
+        self.assertFalse(y.deger(False, 1.0))
+        self.assertFalse(y.deger(True, 1.04))
+        self.assertTrue(y.deger(True, 1.06))
+        self.assertEqual(y.yakalanan, 1)
+
+    def test_agent_params_ile_gelir(self):
+        degerler, uyarilar = parse_agent_params({"pulse_capture_seconds": 0.05})
+        self.assertEqual(degerler, {"pulse_capture_seconds": 0.05})
+        self.assertEqual(uyarilar, [])

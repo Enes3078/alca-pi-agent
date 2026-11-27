@@ -530,6 +530,7 @@ bölümlerindeki gibidir; değerler de ölçerek bulunur ("Ayarı ölçerek bulm
 | `pulse_rearm_seconds` | `ALCA_PULSE_REARM_SECONDS` | saniye |
 | `pulse_max_active_seconds` | `ALCA_PULSE_MAX_ACTIVE_SECONDS` | saniye |
 | `pulse_min_interval_seconds` | `ALCA_PULSE_MIN_INTERVAL_SECONDS` | saniye |
+| `pulse_capture_seconds` | `ALCA_PULSE_CAPTURE_SECONDS` | saniye (0 = kapalı; "Kısa titreşim yakalama") |
 | `duration_unit` | `ALCA_DURATION_UNIT` | `seconds` / `minutes` |
 | `min_duration_seconds` | `ALCA_MIN_DURATION_SECONDS` | saniye |
 | `duration_active_level` | `ALCA_DURATION_ACTIVE_LEVEL` | `high` / `low` |
@@ -554,6 +555,30 @@ bütün düzeni reddettirir: yanlış süzgeçle saymaktansa mevcut düzen süre
 `duration_active_level: "low"`) yalnız NC kontakta doğrudur, NO kontakta terstir; CRM
 ekranı bu birleşimde kontak tipini sorgulatan bir not gösterir, ajan kanıt görürse
 günlüğe yazar ("Pull-up ve okunan seviye").
+
+### Kısa titreşim yakalama (`pulse_capture_seconds`)
+
+Bazı makinelerde röle işte tek, temiz bir vuruş vermez: bobin titreşir, kontak bir
+iş boyunca milisaniyenin altında defalarca açılıp kapanır ve titreşimler arasında
+birkaç saniyelik kesintiler olur (27.11.2026, kilit açma makinesi: bir iş 21 sn'ye
+yayılmış 8 titreşim, aralarında 7 sn'ye varan boşluk). Yoklama (`poll_interval_seconds`)
+bu titreşimlerin yalnız bir kısmını, tek örnekte görür; dedektör tek örneği kararlı
+saymadığı için iş sayılmaz. `pulse_capture_seconds` > 0 iken ajan pinin aktif kenarını
+**kesmeyle** (gpiozero geri çağrısı, çekirdek kenar olayı) yakalar ve aktif seviyeyi bu
+kadar saniye uzatır. Titreşimleri tek işe toplayan `pulse_rearm_seconds`'tır: aralarında
+ondan kısa boşluk olan bütün titreşimler (7–8 tane de olsa) **1 iş** sayılır, iş son
+titreşimden `pulse_rearm_seconds` sonra kaydedilir. Örnek ayar:
+
+```json
+{"pull_up": true, "pulse_edge": "falling", "poll_interval_seconds": 0.001,
+ "pulse_min_active_seconds": 0.001, "pulse_capture_seconds": 0.05,
+ "pulse_rearm_seconds": 10, "pulse_max_active_seconds": 3600, "pulse_min_interval_seconds": 2}
+```
+
+`pulse_rearm_seconds` iş içindeki en uzun kesintiden uzun, iki iş arasındaki en kısa
+boşluktan kısa olmalıdır; bunu `diagnose_gpio.py` ile birkaç iş ölçerek bulun.
+Günlükte `capture=0.05s` görünür; arka uç kenar olayını desteklemezse ajan bunu
+günlüğe yazar ve yoklamayla okumaya devam eder.
 
 ### Doğrulama
 

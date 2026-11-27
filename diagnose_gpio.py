@@ -73,6 +73,7 @@ from alca_pi_agent import (
     Config,
     ConfigError,
     DurationCycleDetector,
+    KenarYakalayici,
     PulseCycleDetector,
     ayar_degeri,
     config_cache_path,
@@ -207,6 +208,8 @@ def ayarlari_belirle(args: argparse.Namespace, dosya: dict[str, str] | None) -> 
         "rearm": sayi(args.rearm, "ALCA_PULSE_REARM_SECONDS", _ONDEGER["pulse_rearm_seconds"]),
         "max_active": sayi(args.max_active, "ALCA_PULSE_MAX_ACTIVE_SECONDS", _ONDEGER["pulse_max_active_seconds"]),
         "min_interval": sayi(args.min_interval, "ALCA_PULSE_MIN_INTERVAL_SECONDS", _ONDEGER["pulse_min_interval_seconds"]),
+        "capture": sayi(getattr(args, "capture", None), "ALCA_PULSE_CAPTURE_SECONDS",
+                        _ONDEGER["pulse_capture_seconds"]),
     }
 
 
@@ -215,7 +218,7 @@ def ayarlari_belirle(args: argparse.Namespace, dosya: dict[str, str] | None) -> 
 # ---------------------------------------------------------------------------
 
 _KOMUT_SATIRI_YOK = {"pin": None, "pull_up": None, "edge": None, "min_active": None, "rearm": None,
-                     "max_active": None, "min_interval": None}
+                     "max_active": None, "min_interval": None, "capture": None}
 
 
 def _sure_ayarlari(dosya: dict[str, str]) -> dict[str, Any]:
@@ -245,6 +248,7 @@ def _spec_ayari(spec) -> dict[str, Any]:
         "rearm": c.pulse_rearm_seconds,
         "max_active": c.pulse_max_active_seconds,
         "min_interval": c.pulse_min_interval_seconds,
+        "capture": c.pulse_capture_seconds,
         "kod": spec.code,
         "ad": spec.name,
         "mod": c.measurement_mode,
@@ -283,6 +287,7 @@ def cihaz_girisleri(yol: Path | None, dosya: dict[str, str] | None) -> list[dict
         crm_url="", device_token="", gpio_bcm=temel["pin"], pull_up=temel["pull_up"], pulse_edge=temel["edge"],
         pulse_min_active_seconds=temel["min_active"], pulse_rearm_seconds=temel["rearm"],
         pulse_max_active_seconds=temel["max_active"], pulse_min_interval_seconds=temel["min_interval"],
+        pulse_capture_seconds=temel["capture"],
         **_sure_ayarlari(d),
     )
     try:
@@ -301,8 +306,8 @@ def _komut_satiri_ezer(ayar: dict[str, Any], args: argparse.Namespace) -> dict[s
         sonuc["pull_up"] = bool(args.pull_up)
     if args.edge:
         sonuc["edge"] = args.edge
-    for alan in ("min_active", "rearm", "max_active", "min_interval"):
-        if getattr(args, alan) is not None:
+    for alan in ("min_active", "rearm", "max_active", "min_interval", "capture"):
+        if getattr(args, alan, None) is not None:
             sonuc[alan] = float(getattr(args, alan))
     return sonuc
 
@@ -679,6 +684,7 @@ def _ayar_metni(ayar: dict[str, Any]) -> str:
     return (
         f"min_active={_yaz(ayar['min_active'])} rearm={_yaz(ayar['rearm'])} "
         f"max_active={_yaz(ayar['max_active'])} min_interval={_yaz(ayar['min_interval'])}"
+        + (f" capture={_yaz(ayar['capture'])}" if ayar.get("capture") else "")
     )
 
 
@@ -971,6 +977,12 @@ class PinIzleyici:
                 stop_stable_seconds=s["stop_stable"],
                 dropout_grace_seconds=s["dropout_grace"],
             )
+        # Kısa titreşim yakalama (ajanla aynı: kenar kesmeyle yakalanır, aktif seviye uzatılır).
+        self.yakalayici = None
+        if not self.sure_modu and float(ayar.get("capture") or 0) > 0:
+            self.yakalayici = KenarYakalayici(self.active_level, float(ayar["capture"]))
+            if not self.yakalayici.bagla(pin):
+                self.yakalayici = None
         self.last = bool(pin.value)
         self.ham_sayi = 0
         self.ajan_sayisi = 0
@@ -983,6 +995,8 @@ class PinIzleyici:
         e = self.etiket
         value = bool(self.pin.value)
         now = time.monotonic()
+        if self.yakalayici is not None:
+            value = self.yakalayici.deger(value, now)
         self.kayit.ekle(now, value)
         ajan_sonucu = None if self.sure_modu else self.ajan.feed(value, now)
         sure_sonucu = self.sure_ajani.feed(value, now) if self.sure_ajani else None
@@ -1115,6 +1129,8 @@ def main() -> int:
     parser.add_argument("--rearm", type=float, default=None, help="Denenecek ALCA_PULSE_REARM_SECONDS.")
     parser.add_argument("--max-active", type=float, default=None, help="Denenecek ALCA_PULSE_MAX_ACTIVE_SECONDS.")
     parser.add_argument("--min-interval", type=float, default=None, help="Denenecek ALCA_PULSE_MIN_INTERVAL_SECONDS.")
+    parser.add_argument("--capture", type=float, default=None,
+                        help="Denenecek ALCA_PULSE_CAPTURE_SECONDS (kisa titresimi kesmeyle yakala; 0 = kapali).")
     parser.add_argument(
         "--is-sayisi", type=_is_sayisi_arg, default=None,
         help="Olcum boyunca makinenin gercekte yaptigi is sayisi (siz sayin; makine kapali denemede 0). "
@@ -1166,7 +1182,9 @@ def main() -> int:
         tur = (" sure girisi" if iz.sure_modu else " vurus girisi") if cok_pin else ""
         print(
             f"{iz.etiket}GPIO{iz.ayar['pin']} izleniyor{tur}. pull_up={str(iz.ayar['pull_up']).lower()} "
-            f"edge={iz.ayar['edge']} initial={int(iz.last)} poll={args.poll}s debounce={args.debounce}s. "
+            f"edge={iz.ayar['edge']} initial={int(iz.last)} poll={args.poll}s debounce={args.debounce}s"
+            + (f" capture={iz.ayar['capture']}s (kisa titresim kesmeyle yakalaniyor)" if iz.yakalayici else "")
+            + ". "
             "Ctrl+C ile cik ve ozeti gor.",
             flush=True,
         )

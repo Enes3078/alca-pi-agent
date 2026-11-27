@@ -53,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.11.26"
+AGENT_VERSION = "2026.11.27"
 
 try:
     import requests
@@ -250,6 +250,13 @@ class Config:
     pulse_rearm_seconds: float = 0.20
     pulse_max_active_seconds: float = 10.0
     pulse_min_interval_seconds: float = DEFAULT_PULSE_MIN_INTERVAL_SECONDS
+    # KISA TİTREŞİM YAKALAMA (27.11.2026): 0 = kapalı (okuma eskisi gibi yalnız
+    # yoklamayla). > 0 ise pinin aktif kenarı KESMEYLE (gpiozero geri çağrısı)
+    # yakalanır ve aktif seviye bu kadar saniye uzatılır: yoklama aralığından
+    # kısa (alt-milisaniye) röle titreşimi kaçmaz. Ardışık titreşimleri tek işe
+    # toplayan pulse_rearm_seconds'tır (titreşimler arası boşluk ondan kısaysa
+    # aynı iş). Bkz. KenarYakalayici.
+    pulse_capture_seconds: float = 0.0
     duration_unit: str = "seconds"
     min_duration_seconds: float = 0.2
     duration_start_stable_seconds: float = 0.20
@@ -317,6 +324,7 @@ def load_config() -> Config:
         pulse_rearm_seconds=float_env("ALCA_PULSE_REARM_SECONDS", "0.20"),
         pulse_max_active_seconds=float_env("ALCA_PULSE_MAX_ACTIVE_SECONDS", "10.0"),
         pulse_min_interval_seconds=float_env("ALCA_PULSE_MIN_INTERVAL_SECONDS", "0.20"),
+        pulse_capture_seconds=float_env("ALCA_PULSE_CAPTURE_SECONDS", "0"),
         duration_unit=unit,
         min_duration_seconds=float_env("ALCA_MIN_DURATION_SECONDS", "0.2"),
         duration_start_stable_seconds=float_env("ALCA_DURATION_START_STABLE_SECONDS", "0.20"),
@@ -863,6 +871,55 @@ def _close_pin(pin: Any) -> None:
             pass
 
 
+class KenarYakalayici:
+    """Yoklamanın kaçırdığı kısa aktif titreşimi yakalar ve ``uzatma`` saniye aktif gösterir.
+
+    Saha (27.11.2026, kilit açma makinesi): röle işte bobini titreştiriyor, NC
+    kontak milisaniyenin altında açılıp kapanıyor; 1 ms yoklama titreşimlerin
+    yalnız bir kısmını, tek örnekte görüyordu (dedektör tek örneği kararlı
+    saymaz) ve iş sayılmıyordu. Pinin aktif kenarı gpiozero geri çağrısıyla
+    (çekirdek kenar olayı) ``isaretle`` olur; ``deger`` o andan ``uzatma``
+    saniye boyunca aktif seviyeyi döner. Yoklamada aktif görülen örnek de
+    işaretler. Böylece her titreşim dedektöre en az ``uzatma`` süreli kararlı
+    bir aktiflik olarak gelir; aralarında ``pulse_rearm_seconds``'tan kısa boşluk
+    olan titreşimler tek iş sayılır.
+    """
+
+    def __init__(self, active_level: bool, uzatma: float, saat=None):
+        self.active_level = bool(active_level)
+        self.uzatma = max(0.0, float(uzatma))
+        self._saat = saat or time.monotonic
+        self._son = float("-inf")
+        self._kilit = threading.Lock()
+        self.yakalanan = 0
+
+    def isaretle(self, *_args: Any) -> None:
+        with self._kilit:
+            self._son = self._saat()
+            self.yakalanan += 1
+
+    def deger(self, ham: bool, now: float) -> bool:
+        if bool(ham) == self.active_level:
+            with self._kilit:
+                self._son = max(self._son, now)
+            return self.active_level
+        with self._kilit:
+            son = self._son
+        if now - son < self.uzatma:
+            return self.active_level
+        return bool(ham)
+
+    def bagla(self, pin: Any) -> bool:
+        """Pinin aktif kenarına bağlanır (pull_up=True'da okunan 0 = gpiozero 'deactivated')."""
+        ozellik = "when_activated" if self.active_level else "when_deactivated"
+        try:
+            setattr(pin, ozellik, self.isaretle)
+        except Exception as exc:  # noqa: BLE001 (arka uç kenar olayını desteklemiyorsa yoklama sürer)
+            print(f"KISA TITRESIM YAKALAMA BAGLANAMADI ({exc}); yalniz yoklama ile okunuyor.", flush=True)
+            return False
+        return True
+
+
 class PulseCycleDetector:
     """Accept only a complete, stable inactive -> active -> inactive cycle."""
 
@@ -1069,13 +1126,19 @@ def run_pulse_mode(
             max_active_seconds=config.pulse_max_active_seconds,
             min_interval_seconds=config.pulse_min_interval_seconds,
         )
+        yakalayici = None
+        if config.pulse_capture_seconds > 0:
+            yakalayici = KenarYakalayici(active_level, config.pulse_capture_seconds)
+            if not yakalayici.bagla(pin):
+                yakalayici = None
         print(
             f"{etiket}pulse cycle detector started "
             + (f"gpio={config.gpio_bcm} " if input_code else "")
             + f"edge={config.pulse_edge} initial_value={int(bool(pin.value))} "
             f"poll={config.poll_interval_seconds}s min_active={config.pulse_min_active_seconds}s "
             f"rearm={config.pulse_rearm_seconds}s max_active={config.pulse_max_active_seconds}s "
-            f"min_interval={config.pulse_min_interval_seconds}s",
+            f"min_interval={config.pulse_min_interval_seconds}s"
+            + (f" capture={config.pulse_capture_seconds}s" if yakalayici else ""),
             flush=True,
         )
         uyari = seviye_uyarisi(config.pull_up, active_level, "pulse", initial=bool(pin.value))
@@ -1083,7 +1146,11 @@ def run_pulse_mode(
             print(f"{etiket}{uyari}", flush=True)
         takili_ipucu_yazildi = False
         while not stop.is_set():
-            result = detector.feed(bool(pin.value), time.monotonic())
+            now = time.monotonic()
+            deger = bool(pin.value)
+            if yakalayici is not None:
+                deger = yakalayici.deger(deger, now)
+            result = detector.feed(deger, now)
             if result and result.get("accepted"):
                 enqueue_measurement(
                     config,
@@ -1282,6 +1349,7 @@ AGENT_PARAMS: dict[str, str] = {
     "pulse_rearm_seconds": "sure",
     "pulse_max_active_seconds": "sure",
     "pulse_min_interval_seconds": "sure",
+    "pulse_capture_seconds": "sure",
     "duration_unit": "secim",
     "min_duration_seconds": "sure",
     "duration_active_level": "secim",
