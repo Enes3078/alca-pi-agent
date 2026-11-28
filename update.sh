@@ -40,4 +40,11 @@ if [ "${AJAN_SAYISI:-0}" -gt 1 ]; then
   echo "[ALCA] Fazla olani durdurun (eski servis ya da elle baslatilmis kopya)."
 fi
 
+# Uzaktan erisim (VPN) durumu tek satir. Tunel kapaliysa CRM'de onay bekliyor
+# olabilir; ayrinti: journalctl -u alca-vpn (README "Uzaktan erisim (VPN)").
+birim_durumu() {
+  if sudo systemctl is-active --quiet "$1" 2>/dev/null; then echo "calisiyor"; else echo "kapali"; fi
+}
+echo "[ALCA] Uzaktan erisim (VPN): zamanlayici $(birim_durumu alca-vpn.timer), tunel $(birim_durumu wg-quick@alca) (ayrinti: journalctl -u alca-vpn -n 20)"
+
 sudo systemctl --no-pager --full status alca-pi-agent

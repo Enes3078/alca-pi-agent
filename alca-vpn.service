@@ -1,0 +1,16 @@
+[Unit]
+Description=AL-CA ERP Pi uzaktan erisim (WireGuard) yoklamasi
+# alca-vpn.timer baslatir (acilistan 30 sn sonra, sonra 5 dk'da bir). Ne yaptigi
+# ve cikis kodu: alca_vpn.py basindaki belge; README "Uzaktan erisim (VPN)".
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/alca-pi-agent.env
+ExecStart=/usr/bin/python3 /opt/alca-pi-agent/alca_vpn.py
+WorkingDirectory=/opt/alca-pi-agent
+# oneshot'ta baslatma suresi ondegerde sinirsizdir; takilan ag cagrisi ya da
+# systemctl sonraki yoklamalari sonsuza dek bekletmesin.
+TimeoutStartSec=3min

@@ -1,0 +1,14 @@
+[Unit]
+Description=AL-CA ERP Pi uzaktan erisim yoklamasi (5 dk'da bir)
+
+[Timer]
+OnBootSec=30s
+# Son BASLATMADAN itibaren sayar: alca-vpn.service basarisiz bitse de (ag yok,
+# CRM kapali) 5 dk sonra yine calisir.
+OnUnitActiveSec=5min
+# Persistent= yalniz OnCalendar= ile anlam tasir; burada etkisizdir, zarari yok.
+Persistent=true
+Unit=alca-vpn.service
+
+[Install]
+WantedBy=timers.target

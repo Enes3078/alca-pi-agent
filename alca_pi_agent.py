@@ -53,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.11.27"
+AGENT_VERSION = "2026.11.28"
 
 try:
     import requests

@@ -8,6 +8,9 @@ APP_DIR="$KOK/opt/alca-pi-agent"
 STATE_DIR="$KOK/var/lib/alca-pi-agent"
 ENV_FILE="$KOK/etc/alca-pi-agent.env"
 SERVICE_FILE="$KOK/etc/systemd/system/alca-pi-agent.service"
+# Uzaktan erisim (WireGuard) yardimcisi: README "Uzaktan erisim (VPN)".
+VPN_SERVICE_FILE="$KOK/etc/systemd/system/alca-vpn.service"
+VPN_TIMER_FILE="$KOK/etc/systemd/system/alca-vpn.timer"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIGURE_MODE="auto"
 
@@ -556,6 +559,18 @@ eski_uygulama_klasorunu_kaldir() {
 
 echo "[ALCA] Python paketleri kontrol ediliyor..."
 sudo apt install -y python3-gpiozero python3-requests python3-rpi.gpio sqlite3
+# Uzaktan erisim (VPN) icin. AYRI satir ve kurulamamasi kurulumu DURDURMAZ: bu
+# betik apt-get update yapmaz; aylardir guncellenmemis Pi'de paket listesi eski
+# kalir ve YENI paketin indirilmesi 404 ile duser (ustteki paketler zaten kurulu
+# oldugu icin indirilmez). Ayni satirda olsaydi set -e ajan guncellemesini de
+# durdururdu. Once listeler tazelenip bir kez daha denenir; yine olmazsa ajan
+# sayar, alca_vpn.py "wg yok" der, sonraki update.sh yeniden dener.
+if ! sudo apt install -y wireguard-tools; then
+  if ! { sudo apt-get update && sudo apt install -y wireguard-tools; }; then
+    echo "[ALCA] UYARI: wireguard-tools kurulamadi; uzaktan erisim (VPN) kapali kalir, ajan etkilenmez." >&2
+    echo "[ALCA] UYARI: internet geldiginde yeniden deneyin:  cd ~/alca-pi-agent && bash update.sh" >&2
+  fi
+fi
 
 GECIS="hayir"
 if eski_kurulum_var; then
@@ -576,7 +591,10 @@ echo "[ALCA] Dosyalar kuruluyor..."
 sudo mkdir -p "$APP_DIR" "$STATE_DIR"
 sudo cp "$REPO_DIR/alca_pi_agent.py" "$APP_DIR/alca_pi_agent.py"
 sudo cp "$REPO_DIR/diagnose_gpio.py" "$APP_DIR/diagnose_gpio.py"
+sudo cp "$REPO_DIR/alca_vpn.py" "$APP_DIR/alca_vpn.py"
 sudo cp "$REPO_DIR/alca-pi-agent.service" "$SERVICE_FILE"
+sudo cp "$REPO_DIR/alca-vpn.service" "$VPN_SERVICE_FILE"
+sudo cp "$REPO_DIR/alca-vpn.timer" "$VPN_TIMER_FILE"
 
 if [ "$GECIS" = "evet" ]; then
   eski_servisi_takma_ada_cevir
@@ -605,6 +623,16 @@ fi
 
 sudo systemctl daemon-reload
 sudo systemctl enable alca-pi-agent
+
+# Uzaktan erisim: zamanlayici her kurulumda etkin ve calisir; yardimci bir kez de
+# hemen calistirilir (--no-block: kurulum ag cagrisini beklemez; sonucu
+# journalctl -u alca-vpn). Ajanin servisinden ONCE: ajan ayakta kalmasa da Pi'ye
+# uzaktan ulasilabilsin. Hata kurulumu durdurmaz, uyarilir.
+if sudo systemctl enable --now alca-vpn.timer; then
+  sudo systemctl start --no-block alca-vpn.service || true
+else
+  echo "[ALCA] UYARI: alca-vpn.timer etkinlestirilemedi; uzaktan erisim (VPN) kapali. Ajan etkilenmez." >&2
+fi
 
 if [ "$GECIS" = "evet" ]; then
   yeni_servisi_baslat_ve_dogrula

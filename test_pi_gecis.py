@@ -14,7 +14,8 @@ git'in ``insteadOf`` ayarıyla yerel depoya yönlenir; ağa çıkılmaz (GIT_ALL
 Sahte systemctl, gerçek systemd'nin bu akışta önemli davranışlarını taklit eder:
 birim dosyaları ancak daemon-reload ile görülür, symlink takma addır (gerçek systemd
 üzerinde de doğrulandı), bilinmeyen birim hata verir, iki ajan birlikte çalışırsa iz
-bırakır.
+bırakır. Zamanlayıcıyı (``.timer``, ``enable --now``) ve oneshot birimi (alca-vpn) de
+tanır: oneshot hiçbir şey çalıştırmaz, yalnız başlatıldığı kaydedilir.
 
 Bu dosyada eski ad BİLEREK geçer: eski kurulumun kendisini canlandırır.
 """
@@ -85,6 +86,8 @@ DURUM = Path(os.environ["SAHTE_DURUM"])
 BIRIMLER = KOK / "etc/systemd/system"
 DOSYA = DURUM / "systemd.json"
 d = json.loads(DOSYA.read_text()) if DOSYA.exists() else {"yuklu": {}, "aktif": []}
+d.setdefault("zamanlayicilar", [])
+d.setdefault("calistirilan", [])
 with open(DURUM / "gunluk", "a") as g:
     g.write(" ".join(sys.argv[1:]) + "\n")
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -100,17 +103,37 @@ def bitir(kod, mesaj=""):
 
 def birim():
     if ad not in d["yuklu"]:
-        bitir(5, f"Unit {ad}.service not found.")
+        bitir(5, f"Unit {ad}{'' if ad.endswith('.timer') else '.service'} not found.")
     return d["yuklu"][ad]
 
 
+def birim_dosyasi(gercek):
+    return BIRIMLER / (gercek if gercek.endswith(".timer") else f"{gercek}.service")
+
+
+def baglar_klasoru(gercek):
+    """[Install] WantedBy= hedefinin .wants klasoru (gercek systemd gibi)."""
+    dosya = birim_dosyasi(gercek)
+    hedef = re.search(r"^WantedBy=(\S+)", dosya.read_text(), re.M) if dosya.exists() else None
+    return BIRIMLER / f"{hedef.group(1) if hedef else 'multi-user.target'}.wants"
+
+
 def baslat(gercek):
-    metin = (BIRIMLER / f"{gercek}.service").read_text()
+    # Zamanlayici calisir durumda kalir ama ajan degildir: ayri listede durur.
+    if gercek.endswith(".timer"):
+        if gercek not in d["zamanlayicilar"]:
+            d["zamanlayicilar"].append(gercek)
+        return
+    metin = birim_dosyasi(gercek).read_text()
     calistir = re.search(r"^ExecStart=\S+ (\S+)", metin, re.M).group(1)
     ayar = re.search(r"^EnvironmentFile=(\S+)", metin, re.M).group(1)
     if not (KOK / calistir.lstrip("/")).exists() or not (KOK / ayar.lstrip("/")).exists():
         return
     if (DURUM / "servis-baslamaz").exists():
+        return
+    # oneshot calisip biter (sahte: hicbir sey calistirilmaz, yalniz iz birakir).
+    if re.search(r"^Type=oneshot$", metin, re.M):
+        d["calistirilan"].append(gercek)
         return
     if d["aktif"] and gercek not in d["aktif"]:
         (DURUM / "cift-ajan").write_text(f"{gercek} basladi, calisan: {d['aktif']}\n")
@@ -127,6 +150,8 @@ if komut == "daemon-reload":
                 d["yuklu"][yol.stem] = hedef
         else:
             d["yuklu"][yol.stem] = yol.stem
+    for yol in BIRIMLER.glob("*.timer"):
+        d["yuklu"][yol.name] = yol.name
 elif komut in {"start", "restart"}:
     gercek = birim()
     if komut == "restart" and gercek in d["aktif"]:
@@ -138,27 +163,41 @@ elif komut == "stop":
         d["aktif"].remove(gercek)
 elif komut == "enable":
     gercek = birim()
-    baglar = BIRIMLER / "multi-user.target.wants"
+    if gercek.endswith(".timer") and (DURUM / "zamanlayici-bozuk").exists():
+        bitir(1, f"Failed to enable unit: {gercek}")
+    baglar = baglar_klasoru(gercek)
     baglar.mkdir(exist_ok=True)
-    bag = baglar / f"{gercek}.service"
+    bag = baglar / birim_dosyasi(gercek).name
     if not bag.is_symlink():
-        bag.symlink_to(f"../{gercek}.service")
+        bag.symlink_to(f"../{birim_dosyasi(gercek).name}")
+    if "--now" in sys.argv:
+        baslat(gercek)
 elif komut == "disable":
     gercek = birim()
-    bag = BIRIMLER / "multi-user.target.wants" / f"{gercek}.service"
+    bag = baglar_klasoru(gercek) / birim_dosyasi(gercek).name
     if bag.is_symlink():
         bag.unlink()
 elif komut == "reset-failed":
     pass
 elif komut in {"is-active", "status"}:
     gercek = d["yuklu"].get(ad, ad)
-    if gercek not in d["aktif"]:
+    if gercek not in d["aktif"] and gercek not in d["zamanlayicilar"]:
         bitir(3, "" if "--quiet" in sys.argv else "inactive")
     if "--quiet" not in sys.argv:
         print(f"{gercek}.service active (running)")
 else:
     bitir(1, f"sahte systemctl bilmiyor: {komut}")
 bitir(0)
+'''
+
+# Paket kurulumu: hiçbir şey kurulmaz, çağrı durum/apt-gunluk'e yazılır.
+# durum/wg-kurulamaz varsa wireguard-tools kurulamaz (eski paket listesi, internet yok).
+SAHTE_APT = r'''#!/bin/sh
+echo "$(basename "$0") $*" >> "$SAHTE_DURUM/apt-gunluk"
+case " $* " in
+  *" wireguard-tools "*) [ -e "$SAHTE_DURUM/wg-kurulamaz" ] && exit 100 ;;
+esac
+exit 0
 '''
 
 # Süreç listesi durum/surecler dosyasıdır ("pid komut satırı"). Gerçek pgrep/pkill
@@ -290,8 +329,8 @@ class GecisTestleri(unittest.TestCase):
     def _sahte_komutlari_yaz(self):
         betikler = {
             "sudo": '#!/bin/sh\nexec "$@"\n',
-            "apt": "#!/bin/sh\nexit 0\n",
-            "apt-get": "#!/bin/sh\nexit 0\n",
+            "apt": SAHTE_APT,
+            "apt-get": SAHTE_APT,
             "dpkg": "#!/bin/sh\nexit 0\n",
             "systemctl": SAHTE_SYSTEMCTL,
             "pgrep": SAHTE_PGREP,
@@ -378,6 +417,17 @@ class GecisTestleri(unittest.TestCase):
         dosya = self.durum / "systemd.json"
         return json.loads(dosya.read_text())["aktif"] if dosya.exists() else []
 
+    def _durum_listesi(self, anahtar):
+        dosya = self.durum / "systemd.json"
+        return json.loads(dosya.read_text()).get(anahtar, []) if dosya.exists() else []
+
+    def _zamanlayicilar(self):
+        return self._durum_listesi("zamanlayicilar")
+
+    def _calistirilanlar(self):
+        """Başlatılıp biten oneshot birimler (alca-vpn), sırayla."""
+        return self._durum_listesi("calistirilan")
+
     def _gunluk(self):
         dosya = self.durum / "gunluk"
         return dosya.read_text().splitlines() if dosya.exists() else []
@@ -448,6 +498,11 @@ class GecisTestleri(unittest.TestCase):
         birimler = self.kok / "etc/systemd/system"
         self.assertFalse((birimler / "multi-user.target.wants/udar-pi-agent.service").exists())
         self.assertTrue((birimler / "multi-user.target.wants/alca-pi-agent.service").is_symlink())
+        # Uzaktan erişim: zamanlayıcı etkin ve çalışıyor, yardımcı bir kez başlatıldı.
+        self.assertTrue((birimler / "timers.target.wants/alca-vpn.timer").is_symlink())
+        self.assertEqual(self._zamanlayicilar(), ["alca-vpn.timer"])
+        self.assertEqual(self._calistirilanlar(), ["alca-vpn"])
+        self.assertTrue((self.kok / "opt/alca-pi-agent/alca_vpn.py").exists())
         # Eski update.sh'nin son adımları takma ad üzerinden başarılı oldu.
         self.assertIn("restart udar-pi-agent", gunluk)
         self.assertIn("--no-pager --full status udar-pi-agent", gunluk)
@@ -496,6 +551,7 @@ class GecisTestleri(unittest.TestCase):
         self.assertFalse((birimler / "udar-pi-agent.service").is_symlink())
         self.assertFalse((birimler / "udar-pi-agent.service").exists())
         self.assertIn("restart alca-pi-agent", self._gunluk())
+        self.assertIn("[ALCA] Uzaktan erisim (VPN): zamanlayici calisiyor, tunel kapali", sonuc.stdout)
         self.assertFalse([s for s in self._gunluk() if "udar-pi-agent" in s and not s.startswith("p")])
         self.assertEqual(self._yeni_env(), token_oncesi)
         self.assertEqual(self._bekleyenler(YENI_KUYRUK), ["BEKLEYEN-1", "BEKLEYEN-2"])
@@ -515,6 +571,8 @@ class GecisTestleri(unittest.TestCase):
             "update.sh": "100755", "alca_pi_agent.py": "100644", "alca-pi-agent.service": "100644",
             "alca-pi-agent.env.example": "100644", "README.md": "100644",
             "test_alca_pi_agent.py": "100644", "test_pi_gecis.py": "100644",
+            "alca_vpn.py": "100644", "alca-vpn.service": "100644", "alca-vpn.timer": "100644",
+            "test_alca_vpn.py": "100644",
         }
         self._yeni_surumu_yayinla()
         agac = _git("ls-tree", "HEAD", cwd=self.yayin, env=self.ortam)
@@ -924,6 +982,64 @@ class GecisTestleri(unittest.TestCase):
         self.assertEqual(_env_oku(self._yeni_env())["ALCA_DEVICE_TOKEN"], SAHTE_TOKEN)
         self.assertEqual(self._bekleyenler(YENI_KUYRUK), ["BEKLEYEN-1", "BEKLEYEN-2"])
         self.assertEqual(self._aktifler(), ["alca-pi-agent"])
+
+
+    # ------------------------------------------------------------------ uzaktan erişim (VPN)
+
+    def _taze_kur(self):
+        self._yeni_surumu_yayinla()
+        klon = self.ev / "alca-pi-agent"
+        _git("clone", "-q", YENI_REPO_URL, str(klon), env=self.ortam)
+        return klon, self._calistir("bash", "install.sh", "--no-config", cwd=klon)
+
+    def test_taze_kurulum_vpn_zamanlayicisini_kurar_ve_bir_kez_calistirir(self):
+        klon, sonuc = self._taze_kur()
+        self.assertTamam(sonuc)
+        birimler = self.kok / "etc/systemd/system"
+        self.assertEqual((self.kok / "opt/alca-pi-agent/alca_vpn.py").read_bytes(),
+                         (BURASI / "alca_vpn.py").read_bytes())
+        for ad in ("alca-vpn.service", "alca-vpn.timer"):
+            with self.subTest(birim=ad):
+                self.assertEqual((birimler / ad).read_bytes(), (BURASI / ad).read_bytes())
+        self.assertTrue((birimler / "timers.target.wants/alca-vpn.timer").is_symlink())
+        self.assertIn("wireguard-tools", (self.durum / "apt-gunluk").read_text())
+
+        gunluk = self._gunluk()
+        self.assertLess(gunluk.index("daemon-reload"), gunluk.index("enable --now alca-vpn.timer"))
+        self.assertLess(gunluk.index("enable --now alca-vpn.timer"), gunluk.index("start --no-block alca-vpn.service"))
+        self.assertEqual(self._zamanlayicilar(), ["alca-vpn.timer"])
+        self.assertEqual(self._calistirilanlar(), ["alca-vpn"])
+        # Zamanlayıcı ve oneshot ajan sayılmaz: ayarsız taze kurulum ajanı başlatmaz (eskisi gibi).
+        self.assertEqual(self._aktifler(), [])
+        self.assertFalse((self.durum / "cift-ajan").exists())
+
+        # Yeniden kurulum hiçbir şeyi değiştirmez; zamanlayıcı tek kalır.
+        once = self._duzen_goruntusu()
+        self.assertTamam(self._calistir("bash", "install.sh", "--no-config", cwd=klon))
+        self.assertEqual(self._duzen_goruntusu(), once)
+        self.assertEqual(self._zamanlayicilar(), ["alca-vpn.timer"])
+
+    def test_wireguard_kurulamazsa_kurulum_biter_ve_uyarilir(self):
+        (self.durum / "wg-kurulamaz").write_text("")
+        _, sonuc = self._taze_kur()
+        self.assertTamam(sonuc)
+        self.assertIn("wireguard-tools kurulamadi", sonuc.stdout)
+        apt = (self.durum / "apt-gunluk").read_text().splitlines()
+        self.assertIn("apt-get update", apt, "paket listesi tazelenip yeniden denenir")
+        self.assertEqual(sum("wireguard-tools" in s for s in apt), 2)
+        self.assertTrue((self.kok / "opt/alca-pi-agent/alca_pi_agent.py").exists())
+        self.assertEqual(self._zamanlayicilar(), ["alca-vpn.timer"], "wg yoksa yardımcı kendisi uyarır")
+
+    def test_zamanlayici_etkinlesmezse_kurulum_biter_ve_uyarilir(self):
+        self._eski_kurulum()
+        (self.durum / "zamanlayici-bozuk").write_text("")
+        self._yeni_surumu_yayinla()
+        sonuc = self._eski_akisi_kos()
+        self.assertTamam(sonuc)
+        self.assertIn("alca-vpn.timer etkinlestirilemedi", sonuc.stdout)
+        self.assertEqual(self._zamanlayicilar(), [])
+        self.assertEqual(self._calistirilanlar(), [])
+        self.assertEqual(self._aktifler(), ["alca-pi-agent"], "ajanın geçişi VPN'den etkilenmez")
 
     # ------------------------------------------------------------------ ajan tek başına
 

@@ -244,6 +244,77 @@ adlandırılır, yeni depo açılmaz**. GitHub eski adresi yeni adrese yönlendi
 Yeni adrese erişilemezse geçen Pi kırılmaz: `origin` değişmez, uyarı yazılır, sonraki
 güncelleme eski adresten sürer.
 
+## Uzaktan erişim (VPN)
+
+Ana sunucudan her Pi'ye bağlanmak (SSH) ve onu güncellemek için WireGuard tüneli.
+Erişimi CRM'de yalnız sistem sahibi açar ve kapatır; üçüncü taraf hizmet yoktur.
+
+**Ne yapar.** `alca-vpn.timer`, `alca_vpn.py`'yi açılıştan 30 sn sonra, sonra 5
+dakikada bir root olarak çalıştırır (`alca-vpn.service`, oneshot). Ayarları ajanın env
+dosyasından okur (`ALCA_CRM_URL`, `ALCA_DEVICE_TOKEN`; eski `UDAR_` adları da geçer).
+Her çalışmada Pi'nin WireGuard anahtarı yoksa üretilir (`/etc/wireguard/alca.key`,
+600) ve CRM'e (`POST /api/production/pi/vpn/`) cihaz tokenı, açık anahtar, makine adı,
+ajan sürümü ve SSH'nin çalışıp çalışmadığı bildirilir. CRM'in cevabına göre:
+
+| CRM durumu | Pi'de ne olur |
+| --- | --- |
+| `pending` (yeni Pi ya da anahtarı değişmiş Pi) | Tünel kapalı kalır; sistem sahibi CRM'den "Erişimi aç" diyene kadar beklenir. |
+| `active` | `/etc/wireguard/alca.conf` (600) yazılır — içerik değişmediyse dosyaya dokunulmaz, tünel yeniden başlamaz — ve `wg-quick@alca` etkin ve çalışır tutulur. SSH yönetim anahtarı eklenir (aşağıda); SSH servisi çalışmıyorsa etkinleştirilip başlatılır. |
+| `disabled` | Tünel durur ve devre dışı kalır, conf silinir. Anahtar kalır: erişim yeniden açılınca kimlik aynıdır. |
+| 404 | Sunucuda VPN kurulu değil: hiçbir şey yapılmaz, günlüğe de yazılmaz. |
+
+Ağ ya da CRM hatasında hiçbir şey değişmez, açık tünel açık kalır; birim o çalışmada
+"failed" görünür, zamanlayıcı 5 dk sonra yine dener. `wg` yoksa (`wireguard-tools`
+kurulamadıysa) tek satır uyarı yazılır. Ajan bunların hiçbirinden etkilenmez.
+
+**Güvenlik.**
+
+- Pi yalnız sunucuya ulaşır: Pi'nin `AllowedIPs`'i yalnız sunucunun VPN adresidir. Pi
+  başka Pi'ye ulaşamaz, Pi'nin internet trafiği tünelden geçmez.
+- Gizli anahtar Pi'de kalır; CRM'e yalnız açık anahtar gider. Cihaz tokenı ve gizli
+  anahtar hiçbir günlüğe yazılmaz. Anahtar dosyası bozuksa yeniden üretilmez (Pi'nin
+  kimliği sessizce değişmesin); hata yazılır.
+- SSH yönetim anahtarı ilk seferde sabitlenir: root'un `authorized_keys`'ine bir kez
+  `from="<sunucunun VPN adresi>",no-agent-forwarding,no-X11-forwarding,no-port-forwarding <anahtar> alca-vpn`
+  satırı eklenir (yalnız tünelden, yönlendirmesiz). Dosyadaki öbür satırlara dokunulmaz.
+  CRM sonradan başka bir anahtar gönderirse satır DEĞİŞTİRİLMEZ, günlüğe uyarı yazılır:
+  CRM ele geçirilse bile Pi'ye kendi anahtarını sokamaz.
+- Yerel yenileme dosyası: sunucunun anahtarı bilerek değiştiyse (sunucu yeniden kuruldu)
+  Pi'nin başındaki yönetici bir kez
+  `sudo mkdir -p /etc/alca-pi-agent && sudo touch /etc/alca-pi-agent/vpn-ssh-yenile`
+  der. Sonraki çalışma satırı yeni anahtarla yeniler ve dosyayı siler.
+- SSH servisi kapalıysa açılır, parola ayarına dokunulmaz. SSH yerel ağdan da dinler;
+  parolayla girişin açık kalıp kalmayacağı Pi'nin kendi ayarıdır.
+
+**Sahada tek seferlik.** Her Pi'de bir kez:
+
+```bash
+cd ~/alca-pi-agent && bash update.sh
+```
+
+Güncelleme `wireguard-tools`'u kurar, yardımcıyı ve iki birimi yerleştirir, zamanlayıcıyı
+açar ve yardımcıyı hemen bir kez çalıştırır. Çıktının sonunda
+`Uzaktan erisim (VPN): zamanlayici calisiyor, tunel ...` satırı görünür; ilk seferde
+tünelin kapalı olması normaldir. Pi CRM'de onay bekleyen olarak belirir; sistem sahibi
+"Erişimi aç" deyince en geç 5 dk içinde tünel açılır. `wireguard-tools` kurulamazsa
+(eski paket listesi, internet yok) güncelleme yine biter, uyarı yazılır; sonraki
+`update.sh` yeniden dener.
+
+**Durum.**
+
+```bash
+systemctl status alca-vpn.timer            # zamanlayıcı ve sonraki çalışma zamanı
+sudo wg show alca                          # tünel: son el sıkışma, aktarılan veri
+journalctl -u alca-vpn -n 50 --no-pager    # her çalışmanın satırları (durum, hata, uyarı)
+sudo systemctl start alca-vpn              # beklemeden bir kez çalıştır
+```
+
+Yönetim sunucunun kendisinden yapılır: önce sunucuya, oradan
+`ssh -i /root/.ssh/alca_pi root@<Pi'nin VPN adresi>` (adres CRM'de görünür).
+
+Sınama: `python3 -m unittest test_alca_vpn` (ağa ve gerçek systemctl'e çıkmaz);
+kurulum adımları `test_pi_gecis.py`'de.
+
 ## Pulse Modu
 
 Her tam sinyal çevrimine 1 işlem yazılacak makinelerde. Öndeğerler:
@@ -758,3 +829,5 @@ Tablet kullanılmayan özel bir kurulumda hedef iş payload ile sabitlenecekse `
 ## Cloudflared Gerekir mi?
 
 Pi, `https://crm.firmaniz.com` veya kullanılacak CRM alan adına doğrudan çıkabiliyorsa Cloudflared gerekmez. CRM yalnız iç ağda kalacaksa veya Pi doğrudan erişemeyecekse Cloudflared/Tailscale/WireGuard gibi bir tünel kurulabilir. Bu ajan için en temiz yapı Pi'nin HTTPS üzerinden CRM API'ye outbound istek atmasıdır.
+Pi'ye yönetim için uzaktan bağlanmak (ana sunucudan SSH) ayrı bir konudur: "Uzaktan
+erişim (VPN)".
