@@ -53,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.11.28"
+AGENT_VERSION = "2026.12.01"
 
 try:
     import requests
@@ -763,7 +763,9 @@ def build_payload(
     return payload
 
 
-def transport_payload(item: QueuedEvent, *, now: datetime | None = None) -> dict[str, Any]:
+def transport_payload(
+    item: QueuedEvent, *, now: datetime | None = None, config: Config | None = None
+) -> dict[str, Any]:
     """Kuyruktaki ölçümü, bu gönderim denemesinin bilgileriyle birlikte döndürür.
 
     Kuyruktaki kayıt değişmez; bu alanlar her denemede yeniden hesaplanır:
@@ -777,9 +779,18 @@ def transport_payload(item: QueuedEvent, *, now: datetime | None = None) -> dict
     - attempts: bu gönderim kaçıncı deneme (ilk gönderimde 1).
     - queue_age_seconds: ölçümden bu gönderime geçen süre, monoton saatle
       (Pi saati arada sıçrasa bile doğru). Pi yeniden başladıysa gönderilmez.
+    - station_code: ``config`` verilirse GÖNDERİM anındaki ayardan gelir (boşsa
+      alan gönderilmez, sunucu cihazın istasyonunu kullanır). İstasyon kodu sabit
+      bir ayardır; yanlış yazılmış kodla sunucunun reddettiği kayıt (01.12.2026:
+      GIBEN ≠ GIBEN-1) ayar düzeltilince kendiliğinden gider, kuyrukta takılmaz.
     Kayıt tekrarını ``idempotency_key`` önler; o değişmez.
     """
     body = dict(item.payload)
+    if config is not None:
+        if config.station_code:
+            body["station_code"] = config.station_code
+        else:
+            body.pop("station_code", None)
     body["agent_version"] = AGENT_VERSION
     body.setdefault("measured_by_version", None)
     body["queued_at"] = item.queued_at
@@ -797,7 +808,7 @@ def sender_loop(config: Config, events: PersistentQueue, stop: threading.Event) 
         if not item:
             stop.wait(0.5)
             continue
-        payload = transport_payload(item)
+        payload = transport_payload(item, config=config)
         try:
             response = session.post(config.endpoint, json=payload, timeout=config.timeout)
             if 200 <= response.status_code < 300:
@@ -1641,6 +1652,25 @@ def config_fetch_loop(config: Config, session: Any, results: "queue.Queue[FetchR
         stop.wait(max(CONFIG_REFRESH_MIN_SECONDS, aralik))
 
 
+def istasyon_kodu_uyarisi(ayar: str, cihazin: Any) -> str | None:
+    """Ayardaki istasyon kodu CRM'deki cihazın istasyonundan farklıysa uyarı metni.
+
+    01.12.2026: kurulumda "istasyon kodu" sorusuna makine adı yazılmıştı (GIBEN; CRM'de
+    GIBEN-1) ve sunucu her kaydı reddediyordu. Kod isteğe bağlıdır; boşken cihazın kendi
+    istasyonu kullanılır. Eski sunucu (alan yok) ya da boş ayar uyarı vermez.
+    """
+    ayar = (ayar or "").strip()
+    cihazin = str(cihazin or "").strip()
+    if not ayar or not cihazin or ayar == cihazin:
+        return None
+    return (
+        f"ALCA_STATION_CODE={ayar} ama bu cihazin CRM'deki istasyonu {cihazin}. Kayitlar {ayar} "
+        f"istasyonuna yazilmaya calisilir; o kod CRM'de yoksa sunucu reddeder. Cihazin kendi "
+        f"istasyonu icin ALCA_STATION_CODE'u bos birakin: sudo nano /etc/alca-pi-agent.env, "
+        f"sonra sudo systemctl restart alca-pi-agent"
+    )
+
+
 class DeviceConfigSource:
     """Giriş düzeninin kaynağı: sunucu cevabı, önbellek ya da ortam ayarı.
 
@@ -1655,6 +1685,7 @@ class DeviceConfigSource:
         self._cache_version: str | None = None
         self._reddedilen: str | None = None
         self._son_hata: str | None = None
+        self._istasyon_uyarisi: str | None = None
 
     def legacy_plan(self, source: str = "ortam", version: str | None = None) -> Plan:
         return Plan(version, [legacy_spec(self.base)], source, {})
@@ -1668,7 +1699,12 @@ class DeviceConfigSource:
         for uyari in uyarilar:
             self._yaz(f"UYARI: {uyari}")
         device = body.get("device")
-        return Plan(version, specs, source, dict(device) if isinstance(device, Mapping) else {})
+        device = dict(device) if isinstance(device, Mapping) else {}
+        uyari = istasyon_kodu_uyarisi(self.base.station_code, device.get("station_code"))
+        if uyari and uyari != self._istasyon_uyarisi:
+            self._yaz(f"UYARI: {uyari}")
+        self._istasyon_uyarisi = uyari
+        return Plan(version, specs, source, device)
 
     def cached_plan(self) -> Plan | None:
         body = read_config_cache(self.cache_path, self.base.device_token)

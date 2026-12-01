@@ -260,7 +260,9 @@ write_env_file() {
     note="${note:-GPIO${gpio_bcm} vurus sayimi}"
   fi
 
-  station_code="$(ask_default "Istasyon kodu (orn: M-01, bos kalabilir)" "$(current_env_value ALCA_STATION_CODE || true)")"
+  echo "Istasyon kodu: BOS BIRAKIN (Enter). Bos kalirsa cihazin CRM'deki kendi istasyonu kullanilir."
+  echo "  Yalniz bu cihazin verisi BASKA bir istasyona yazilacaksa CRM'deki TAM kodu yazin (makine adi degil)."
+  station_code="$(ask_default "Istasyon kodu (onerilen: bos)" "$(current_env_value ALCA_STATION_CODE || true)")"
   line_id="$(ask_default "Is emri satir ID (genelde bos birak)" "$(current_env_value ALCA_LINE_ID || true)")"
   operator_id="$(ask_default "Operator ID (genelde bos birak)" "$(current_env_value ALCA_OPERATOR_ID || true)")"
 

@@ -194,6 +194,13 @@ ALCA_DEVICE_TOKEN=CRMDEKI_CIHAZ_TOKENI
 ALCA_GPIO_BCM=27
 ```
 
+`ALCA_STATION_CODE` **boş bırakılır**: boşken kayıtlar cihazın CRM'deki kendi istasyonuna
+yazılır. Yalnız veri başka bir istasyona yazılacaksa CRM'deki **tam** istasyon kodu yazılır
+(makine adı değil). CRM'de olmayan kodu sunucu `unknown_station` hatasıyla reddeder; ajan
+açılışta kod cihazın istasyonundan farklıysa `UYARI: ALCA_STATION_CODE=...` yazar. Kuyrukta
+bekleyen kayıt gönderilirken bu satırın o anki değeri kullanılır: kod düzeltilip servis yeniden
+başlatılınca reddedilmiş kayıtlar kendiliğinden gider (2026-12-01).
+
 Servisi başlat:
 
 ```bash

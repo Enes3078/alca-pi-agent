@@ -167,8 +167,8 @@ from pathlib import Path
 from alca_pi_agent import Config, PersistentQueue, retry_delay, transport_payload
 
 
-def _config():
-    return Config(crm_url="https://ornek.test", device_token="test")
+def _config(**degerler):
+    return Config(crm_url="https://ornek.test", device_token="test", **degerler)
 
 
 class RetryDelayTests(unittest.TestCase):
@@ -653,6 +653,18 @@ class GonderimAlanlariTests(unittest.TestCase):
         govde = transport_payload(kuyruk.peek())
         self.assertEqual(govde["measured_by_version"], "BASKA-SURUM")
         self.assertEqual(govde["agent_version"], AGENT_VERSION)
+
+    def test_istasyon_kodu_gonderim_anindaki_ayardan_gelir(self):
+        # 01.12.2026 GIBEN: yanlış kodla kuyruğa giren kayıt, ayar düzeltilince kendiliğinden gider.
+        kuyruk = self._kuyruk()
+        enqueue_measurement(_config(station_code="GIBEN"), kuyruk, delta=1.0)
+        oge = kuyruk.peek()
+        self.assertEqual(oge.payload["station_code"], "GIBEN")
+        self.assertNotIn("station_code", transport_payload(oge, config=_config(station_code="")))
+        self.assertEqual(transport_payload(oge, config=_config(station_code="GIBEN-1"))["station_code"], "GIBEN-1")
+        # Ayarsız çağrı (eski davranış) kaydı olduğu gibi gönderir; kuyruktaki kayıt değişmez.
+        self.assertEqual(transport_payload(oge)["station_code"], "GIBEN")
+        self.assertEqual(kuyruk.peek().payload["station_code"], "GIBEN")
 
     def test_olcum_kaydi_saat_durumunu_tasir(self):
         kuyruk = self._kuyruk()
@@ -1582,6 +1594,7 @@ from alca_pi_agent import (
     ReaderSupervisor,
     config_cache_path,
     fetch_device_config,
+    istasyon_kodu_uyarisi,
     legacy_spec,
     parse_agent_params,
     read_config_cache,
@@ -1778,6 +1791,20 @@ class CihazAyariKaynagiTests(unittest.TestCase):
         for sonuc in sonuclar:
             q.put(sonuc)
         return q
+
+    def test_istasyon_kodu_cihazinkinden_farkliysa_bir_kez_uyarir(self):
+        kaynak = DeviceConfigSource(Config(crm_url="https://ornek.test", device_token=GIZLI_TOKEN, gpio_bcm=27,
+                                           queue_db=self.queue_db, station_code="GIBEN"), cache_path=self.cache)
+        govde = _govde()
+        govde["device"]["station_code"] = "GIBEN-1"
+        kaynak.plan_from(govde, version="v1", source="CRM")
+        kaynak.plan_from(govde, version="v1", source="CRM")
+        self.assertEqual(self.cikti.getvalue().count("ALCA_STATION_CODE=GIBEN ama"), 1)
+        self.assertIn("GIBEN-1", self.cikti.getvalue())
+        # Boş ayar, aynı kod ya da alanı bilmeyen eski sunucu uyarı vermez.
+        self.assertIsNone(istasyon_kodu_uyarisi("", "GIBEN-1"))
+        self.assertIsNone(istasyon_kodu_uyarisi("GIBEN-1", "GIBEN-1"))
+        self.assertIsNone(istasyon_kodu_uyarisi("GIBEN", None))
 
     def test_onbellek_kuyruk_dosyasinin_yaninda(self):
         self.assertEqual(self.cache, self.queue_db.with_name("machine_events.sqlite3.config.json"))
