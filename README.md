@@ -609,6 +609,7 @@ bölümlerindeki gibidir; değerler de ölçerek bulunur ("Ayarı ölçerek bulm
 | `pulse_max_active_seconds` | `ALCA_PULSE_MAX_ACTIVE_SECONDS` | saniye |
 | `pulse_min_interval_seconds` | `ALCA_PULSE_MIN_INTERVAL_SECONDS` | saniye |
 | `pulse_capture_seconds` | `ALCA_PULSE_CAPTURE_SECONDS` | saniye (0 = kapalı; "Kısa titreşim yakalama") |
+| `pulse_min_cycle_seconds` | `ALCA_PULSE_MIN_CYCLE_SECONDS` | saniye (0 = kapalı; "En kısa iş") |
 | `duration_unit` | `ALCA_DURATION_UNIT` | `seconds` / `minutes` |
 | `min_duration_seconds` | `ALCA_MIN_DURATION_SECONDS` | saniye |
 | `duration_active_level` | `ALCA_DURATION_ACTIVE_LEVEL` | `high` / `low` |
@@ -657,6 +658,16 @@ titreşimden `pulse_rearm_seconds` sonra kaydedilir. Örnek ayar:
 boşluktan kısa olmalıdır; bunu `diagnose_gpio.py` ile birkaç iş ölçerek bulun.
 Günlükte `capture=0.05s` görünür; arka uç kenar olayını desteklemezse ajan bunu
 günlüğe yazar ve yoklamayla okumaya devam eder.
+
+### En kısa iş (`pulse_min_cycle_seconds`)
+
+Kesintiler `pulse_rearm_seconds` ile tek işe birleştikten sonra aktifliği bu kadar
+saniyeden kısa kalan çevrim **sayılmaz** (günlükte `pulse ignored reason=too_short`).
+İşten bağımsız tek kısa sinyal (başlatma, sıkıştırma, parazit) parça sayılmasın diye
+(02.12.2026, kilit açma makinesi: gerçek kapı 26–36 sn sinyal veriyor, işten ayrı 0,1
+sn'lik tek sinyaller günlük sayımın üçte birini kapı diye sayıyordu; ayar 3 sn). Gerçek
+işin en kısa süresinden kısa verilir; 0 = kapalı (öndeğer, eski davranış). Günlükte
+`min_cycle=3.0s` görünür.
 
 ### Doğrulama
 

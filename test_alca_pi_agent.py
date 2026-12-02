@@ -1382,6 +1382,7 @@ class EskiOnekTests(unittest.TestCase):
         "PULSE_MAX_ACTIVE_SECONDS": "11",
         "PULSE_MIN_INTERVAL_SECONDS": "0.4",
         "PULSE_CAPTURE_SECONDS": "0.07",
+        "PULSE_MIN_CYCLE_SECONDS": "3.5",
         "DURATION_UNIT": "minutes",
         "MIN_DURATION_SECONDS": "1.1",
         "DURATION_START_STABLE_SECONDS": "0.5",
@@ -2864,6 +2865,26 @@ class KisaTitresimYakalamaTests(unittest.TestCase):
         self.assertFalse(y.deger(True, 1.04))
         self.assertTrue(y.deger(True, 1.06))
         self.assertEqual(y.yakalanan, 1)
+
+    def test_en_kisa_is_kisa_cevrimi_saymaz_uzun_isi_sayar(self):
+        # 02.12.2026 kilit açma: işten bağımsız 0,1 sn'lik tek sinyal kapı sayılmasın; gerçek iş 26-36 sn.
+        degerler, uyarilar = parse_agent_params({"pulse_min_cycle_seconds": 3})
+        self.assertEqual((degerler, uyarilar), ({"pulse_min_cycle_seconds": 3.0}, []))
+        d = PulseCycleDetector(active_level=True, min_active_seconds=0.0, rearm_seconds=2.0,
+                               max_active_seconds=3600.0, min_interval_seconds=0.0, min_cycle_seconds=3.0)
+        olaylar = []
+        for t, v in ((0, 0), (5, 1), (5.05, 1), (5.1, 0), (7.2, 0),          # tek kısa sinyal: 0,1 sn
+                     (20, 1), (20.05, 1), (21, 0), (22.5, 1), (22.55, 1),     # iş: 10 sn, iç kesinti 1,5 sn
+                     (30, 0), (32.1, 0)):
+            sonuc = d.feed(bool(v), float(t))
+            if sonuc:
+                olaylar.append((sonuc["accepted"], sonuc.get("reason"), round(sonuc["active_seconds"], 1)))
+        self.assertEqual(olaylar, [(False, "too_short", 0.1), (True, None, 10.0)])
+        # Öndeğer (0) eski davranış: kısa sinyal de sayılır.
+        d0 = PulseCycleDetector(active_level=True, min_active_seconds=0.0, rearm_seconds=2.0,
+                                max_active_seconds=3600.0, min_interval_seconds=0.0)
+        sonuclar = [d0.feed(bool(v), float(t)) for t, v in ((0, 0), (5, 1), (5.05, 1), (5.1, 0), (7.2, 0))]
+        self.assertEqual([s["accepted"] for s in sonuclar if s], [True])
 
     def test_agent_params_ile_gelir(self):
         degerler, uyarilar = parse_agent_params({"pulse_capture_seconds": 0.05})

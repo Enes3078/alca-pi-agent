@@ -296,7 +296,7 @@ class IstekTestleri(VpnTestTabani):
             "agent_version": alca_pi_agent.AGENT_VERSION,
             "ssh_active": False,
         })
-        self.assertEqual(alca_pi_agent.AGENT_VERSION, "2026.12.01")
+        self.assertEqual(alca_pi_agent.AGENT_VERSION, "2026.12.02")
         self.assertIn(["systemctl", "is-active", "--quiet", "ssh.service", "ssh.socket"], self.komut.cagrilar)
 
     def test_ssh_calisiyorsa_ssh_active_true(self):

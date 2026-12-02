@@ -53,7 +53,7 @@ from typing import Any, Mapping, NamedTuple
 # olmaz. Karar sırası: README "Kaydı hangi ajan ölçtü?". Davranışı
 # değiştiren her değişiklikte artırılır (biçim: YIL.AY.GÜN, aynı gün ikinci
 # sürüm için .2).
-AGENT_VERSION = "2026.12.01"
+AGENT_VERSION = "2026.12.02"
 
 try:
     import requests
@@ -257,6 +257,11 @@ class Config:
     # toplayan pulse_rearm_seconds'tır (titreşimler arası boşluk ondan kısaysa
     # aynı iş). Bkz. KenarYakalayici.
     pulse_capture_seconds: float = 0.0
+    # EN KISA İŞ (02.12.2026): kesintiler rearm ile birleştikten sonra aktifliği
+    # bundan kısa kalan çevrim sayılmaz (reason=too_short). 0 = kapalı. Saha:
+    # kilit açma makinesinde işten bağımsız 0,1 sn'lik tek sinyaller (başlatma /
+    # sıkıştırma) günlük sayımın üçte birini kapı diye sayıyordu; gerçek iş 26-36 sn.
+    pulse_min_cycle_seconds: float = 0.0
     duration_unit: str = "seconds"
     min_duration_seconds: float = 0.2
     duration_start_stable_seconds: float = 0.20
@@ -325,6 +330,7 @@ def load_config() -> Config:
         pulse_max_active_seconds=float_env("ALCA_PULSE_MAX_ACTIVE_SECONDS", "10.0"),
         pulse_min_interval_seconds=float_env("ALCA_PULSE_MIN_INTERVAL_SECONDS", "0.20"),
         pulse_capture_seconds=float_env("ALCA_PULSE_CAPTURE_SECONDS", "0"),
+        pulse_min_cycle_seconds=float_env("ALCA_PULSE_MIN_CYCLE_SECONDS", "0"),
         duration_unit=unit,
         min_duration_seconds=float_env("ALCA_MIN_DURATION_SECONDS", "0.2"),
         duration_start_stable_seconds=float_env("ALCA_DURATION_START_STABLE_SECONDS", "0.20"),
@@ -942,9 +948,11 @@ class PulseCycleDetector:
         rearm_seconds: float,
         max_active_seconds: float,
         min_interval_seconds: float,
+        min_cycle_seconds: float = 0.0,
     ):
         self.active_level = active_level
         self.min_active_seconds = max(0.0, min_active_seconds)
+        self.min_cycle_seconds = max(0.0, min_cycle_seconds)
         self.rearm_seconds = max(0.0, rearm_seconds)
         self.max_active_seconds = max(0.0, max_active_seconds)
         self.min_interval_seconds = max(0.0, min_interval_seconds)
@@ -1007,6 +1015,8 @@ class PulseCycleDetector:
         timing = {"active_seconds": active_seconds, "started_at": started_at, "ended_at": ended_at}
         if self.max_active_seconds > 0 and active_seconds > self.max_active_seconds:
             return {"accepted": False, "reason": "active_too_long", **timing}
+        if self.min_cycle_seconds > 0 and active_seconds < self.min_cycle_seconds:
+            return {"accepted": False, "reason": "too_short", **timing}
         if ended_at - self.last_emitted_at < self.min_interval_seconds:
             return {"accepted": False, "reason": "rate_limited", **timing}
         self.last_emitted_at = ended_at
@@ -1136,6 +1146,7 @@ def run_pulse_mode(
             rearm_seconds=config.pulse_rearm_seconds,
             max_active_seconds=config.pulse_max_active_seconds,
             min_interval_seconds=config.pulse_min_interval_seconds,
+            min_cycle_seconds=config.pulse_min_cycle_seconds,
         )
         yakalayici = None
         if config.pulse_capture_seconds > 0:
@@ -1149,7 +1160,8 @@ def run_pulse_mode(
             f"poll={config.poll_interval_seconds}s min_active={config.pulse_min_active_seconds}s "
             f"rearm={config.pulse_rearm_seconds}s max_active={config.pulse_max_active_seconds}s "
             f"min_interval={config.pulse_min_interval_seconds}s"
-            + (f" capture={config.pulse_capture_seconds}s" if yakalayici else ""),
+            + (f" capture={config.pulse_capture_seconds}s" if yakalayici else "")
+            + (f" min_cycle={config.pulse_min_cycle_seconds}s" if config.pulse_min_cycle_seconds > 0 else ""),
             flush=True,
         )
         uyari = seviye_uyarisi(config.pull_up, active_level, "pulse", initial=bool(pin.value))
@@ -1361,6 +1373,7 @@ AGENT_PARAMS: dict[str, str] = {
     "pulse_max_active_seconds": "sure",
     "pulse_min_interval_seconds": "sure",
     "pulse_capture_seconds": "sure",
+    "pulse_min_cycle_seconds": "sure",
     "duration_unit": "secim",
     "min_duration_seconds": "sure",
     "duration_active_level": "secim",

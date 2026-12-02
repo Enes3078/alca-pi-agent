@@ -249,6 +249,7 @@ def _spec_ayari(spec) -> dict[str, Any]:
         "max_active": c.pulse_max_active_seconds,
         "min_interval": c.pulse_min_interval_seconds,
         "capture": c.pulse_capture_seconds,
+        "min_cycle": c.pulse_min_cycle_seconds,
         "kod": spec.code,
         "ad": spec.name,
         "mod": c.measurement_mode,
@@ -967,6 +968,8 @@ class PinIzleyici:
             rearm_seconds=ayar["rearm"],
             max_active_seconds=ayar["max_active"],
             min_interval_seconds=ayar["min_interval"],
+            # En kısa iş (ajan 2026.12.02); tek pinli ayar sözlüğünde yoksa kapalı.
+            min_cycle_seconds=ayar.get("min_cycle") or 0.0,
         )
         self.sure_ajani = None
         if self.sure_modu:
